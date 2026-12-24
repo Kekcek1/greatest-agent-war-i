@@ -28,7 +28,7 @@ ALLOWED_TOOLS = [
     "state", "inventory", "entities", "find_block", "block", "looking_at",
     "messages", "events", "goto", "look_at", "break", "place", "interact",
     "use_item", "select", "attack", "hunt", "collect", "drop", "respawn",
-    "stop", "chat", "wait", "wait_for",
+    "stop", "chat", "wait", "wait_for", "close",
 ]
 
 TURN_PROMPT = """Сейчас твой ход #{turn}. Фаза: {phase}. Кровати: Волки {bed_wolves}, Вороны {bed_ravens}.
@@ -287,7 +287,8 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
     system_prompt += (
         "\n\nОГРАНИЧЕНИЕ РАНТАЙМА: UI-крафт в headless-клиенте недоступен — не вызывай open_inventory/click_slot/ui "
         "(возвращают «no renderer yet» и подвешивают клиент). Для крафта используй chat: !craft <item> [count] "
-        "(2x2 где угодно, 3x3 рядом с верстаком); ответ приходит системным сообщением [craft]."
+        "(2x2 где угодно, 3x3 рядом с верстаком); ответ приходит системным сообщением [craft]. "
+        "Если экран инвентаря/верстака открыт (screen != playing) — вызови close; не открывай верстак через interact."
     )
     turns = 0
     try:

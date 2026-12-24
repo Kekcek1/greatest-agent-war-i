@@ -115,6 +115,15 @@ pub struct DeathEvent {
     pub killer: Option<String>,
 }
 
+/// Enemy PvP hit from the mod log (`damage` event): `attacker` dealt `amount` to `victim`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DamageEvent {
+    pub ts: u64,
+    pub attacker: String,
+    pub victim: String,
+    pub amount: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

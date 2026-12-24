@@ -278,6 +278,48 @@ pub fn read_deaths(path: &str) -> Vec<aw_domain::DeathEvent> {
     result
 }
 
+/// Parse `damage` events (`actor` = attacker, `data.victim`, `data.amount`).
+pub fn read_damage(path: &str) -> Vec<aw_domain::DamageEvent> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let mut result = Vec::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("damage") {
+            continue;
+        }
+        let Some(ts) = value.get("ts").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(attacker) = value.get("actor").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(data) = value.get("data") else {
+            continue;
+        };
+        let Some(victim) = data.get("victim").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(amount) = data.get("amount").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !amount.is_finite() || amount < 0.0 {
+            continue;
+        }
+        result.push(aw_domain::DamageEvent {
+            ts,
+            attacker: attacker.to_string(),
+            victim: victim.to_string(),
+            amount,
+        });
+    }
+    result
+}
+
 pub fn append_jsonl<T: Serialize>(path: &str, value: &T) -> Result<(), String> {
     if let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent)

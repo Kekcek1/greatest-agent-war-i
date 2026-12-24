@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use aw_domain::{
-    BedBreakEvent, BedPositions, DeathEvent, Phase, PhaseSchedule, PhaseView, Team,
+    BedBreakEvent, BedPositions, DamageEvent, DeathEvent, Phase, PhaseSchedule, PhaseView, Team,
     fixed_phase_view, team_for_agent,
 };
 use aw_dto::{AgentStatus, RefereeEvent, ServerStatus, StatusSnapshot};
@@ -119,12 +119,57 @@ pub fn pvp_kills(
     kills
 }
 
-/// Timeout winner by PvP kills; equal kills fall through to the next tiebreak (not yet tracked).
-pub fn timeout_winner(kills: KillStats) -> Option<Team> {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DamageStats {
+    pub wolves: f64,
+    pub ravens: f64,
+}
+
+/// Enemy PvP damage dealt inside the war window `[war_start_ms, war_end_ms)` (open bounds = all events).
+pub fn pvp_damage(
+    hits: &[DamageEvent],
+    war_start_ms: Option<u64>,
+    war_end_ms: Option<u64>,
+) -> DamageStats {
+    let mut damage = DamageStats::default();
+    for hit in hits {
+        if war_start_ms.is_some_and(|start| hit.ts < start)
+            || war_end_ms.is_some_and(|end| hit.ts >= end)
+        {
+            continue;
+        }
+        let Some(attacker_team) = team_for_agent(&hit.attacker) else {
+            continue;
+        };
+        let Some(victim_team) = team_for_agent(&hit.victim) else {
+            continue;
+        };
+        if attacker_team == victim_team {
+            continue;
+        }
+        match attacker_team {
+            Team::Wolves => damage.wolves += hit.amount,
+            Team::Ravens => damage.ravens += hit.amount,
+        }
+    }
+    damage
+}
+
+/// Timeout tiebreak: PvP kills, then PvP damage; equal both is a draw.
+pub fn timeout_winner(kills: KillStats, damage: DamageStats) -> Option<Team> {
+    const DAMAGE_EPSILON: f64 = 1e-6;
     match kills.wolves.cmp(&kills.ravens) {
         std::cmp::Ordering::Greater => Some(Team::Wolves),
         std::cmp::Ordering::Less => Some(Team::Ravens),
-        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Equal => {
+            if damage.wolves - damage.ravens > DAMAGE_EPSILON {
+                Some(Team::Wolves)
+            } else if damage.ravens - damage.wolves > DAMAGE_EPSILON {
+                Some(Team::Ravens)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -396,7 +441,12 @@ mod tests {
                 ravens: 1
             }
         );
-        assert_eq!(timeout_winner(kills), None, "equal kills are not a win");
+        let zero = DamageStats::default();
+        assert_eq!(
+            timeout_winner(kills, zero),
+            None,
+            "equal kills+damage is a draw"
+        );
     }
 
     #[test]
@@ -414,11 +464,102 @@ mod tests {
                 ravens: 1
             }
         );
-        assert_eq!(timeout_winner(kills), Some(Team::Wolves));
+        let huge_ravens_damage = DamageStats {
+            wolves: 1.0,
+            ravens: 999.0,
+        };
+        assert_eq!(
+            timeout_winner(kills, huge_ravens_damage),
+            Some(Team::Wolves),
+            "kills outrank damage"
+        );
         let reverse = KillStats {
             wolves: 0,
             ravens: 1,
         };
-        assert_eq!(timeout_winner(reverse), Some(Team::Ravens));
+        assert_eq!(
+            timeout_winner(reverse, DamageStats::default()),
+            Some(Team::Ravens)
+        );
+    }
+
+    fn hit(ts: u64, attacker: &str, victim: &str, amount: f64) -> DamageEvent {
+        DamageEvent {
+            ts,
+            attacker: attacker.to_string(),
+            victim: victim.to_string(),
+            amount,
+        }
+    }
+
+    #[test]
+    fn pvp_damage_sums_enemy_agents_in_war_window() {
+        let hits = [
+            hit(1_500, "Agent02", "Agent05", 9.0),  // before war: ignored
+            hit(2_100, "Agent02", "Agent05", 4.5),  // wolves in war
+            hit(2_200, "Agent05", "Agent01", 2.25), // ravens in war
+            hit(2_300, "Agent03", "Agent04", 9.0),  // same tribe: ignored
+            hit(2_400, "Zombie", "Agent03", 5.0),   // non-agent attacker: ignored
+            hit(2_500, "Agent06", "Zombie", 5.0),   // non-agent victim: ignored
+            hit(3_000, "Agent07", "Agent02", 7.0),  // war end is exclusive: ignored
+            hit(2_600, "Agent01", "Agent06", 0.0),  // zero damage: counted as zero
+        ];
+        let damage = pvp_damage(&hits, Some(2_000), Some(3_000));
+        assert_eq!(
+            damage,
+            DamageStats {
+                wolves: 4.5,
+                ravens: 2.25
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_tiebreak_damage_on_equal_kills_and_draw_when_both_equal() {
+        let kills = KillStats {
+            wolves: 1,
+            ravens: 1,
+        };
+        assert_eq!(
+            timeout_winner(
+                kills,
+                DamageStats {
+                    wolves: 10.0,
+                    ravens: 9.5
+                }
+            ),
+            Some(Team::Wolves)
+        );
+        assert_eq!(
+            timeout_winner(
+                kills,
+                DamageStats {
+                    wolves: 9.5,
+                    ravens: 10.0
+                }
+            ),
+            Some(Team::Ravens)
+        );
+        assert_eq!(
+            timeout_winner(
+                kills,
+                DamageStats {
+                    wolves: 10.0,
+                    ravens: 10.0 + 1e-9
+                }
+            ),
+            None,
+            "float noise within epsilon is a draw"
+        );
+        assert_eq!(
+            timeout_winner(
+                kills,
+                DamageStats {
+                    wolves: 10.0,
+                    ravens: 10.0
+                }
+            ),
+            None
+        );
     }
 }

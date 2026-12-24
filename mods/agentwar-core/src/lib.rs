@@ -649,6 +649,22 @@ impl Hooks for AgentWarCore {
                 if let Ok(mut map) = last_attacker().lock() {
                     map.insert(victim_uuid, (attacker_uuid, now_ms()));
                 }
+                let raw = f64::from(event.container.new_damage());
+                let rounded = if raw.is_finite() {
+                    (raw.max(0.0) * 100.0).round() / 100.0
+                } else {
+                    0.0
+                };
+                let amount = if rounded == 0.0 { 0.0 } else { rounded };
+                emit(
+                    "damage",
+                    Some(&name_for(attacker_uuid)),
+                    &[
+                        ("victim", js(&name_for(victim_uuid))),
+                        ("amount", format!("{amount:.2}")),
+                        ("cause", js(event.source.damage_type)),
+                    ],
+                );
                 Flow::Continue
             }
             _ => Flow::Continue,

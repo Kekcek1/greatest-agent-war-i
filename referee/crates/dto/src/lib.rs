@@ -36,9 +36,17 @@ pub struct KillStatsDto {
     pub ravens: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// PvP damage dealt during the war window (timeout tiebreak, second criterion).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DamageStatsDto {
+    pub wolves: f64,
+    pub ravens: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StatsDto {
     pub kills: KillStatsDto,
+    pub damage: DamageStatsDto,
 }
 
 /// Формат `~/aw/state/agents-status.json`; его читает WarHealer.

@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use aw_adapter_horizon::{
     HorizonConfig, append_jsonl, console_command, now_ms, probe_agent, read_bed_breaks,
-    read_deaths, respawn_agent, write_json_atomic,
+    read_damage, read_deaths, respawn_agent, write_json_atomic,
 };
 use aw_domain::{BedPositions, Phase, PhaseSchedule, Team};
-use aw_dto::{BedPositionsDto, KillStatsDto, StatsDto};
+use aw_dto::{BedPositionsDto, DamageStatsDto, KillStatsDto, StatsDto};
 use aw_usecase::{
     AgentProbe, AgentSpec, TransitionTracker, bed_winner, build_snapshot, parse_agents, phase_for,
-    pvp_kills, timeout_winner,
+    pvp_damage, pvp_kills, timeout_winner,
 };
 
 #[derive(Debug, Clone)]
@@ -182,6 +182,12 @@ fn main() {
             read_deaths(&cfg.game_events_file)
         };
         let kills = pvp_kills(&deaths, war_start, war_end);
+        let damage_events = if base_phase == Phase::Peace {
+            Vec::new()
+        } else {
+            read_damage(&cfg.game_events_file)
+        };
+        let damage = pvp_damage(&damage_events, war_start, war_end);
 
         if winner.is_none() && base_phase == Phase::War {
             let breaks = read_bed_breaks(&cfg.game_events_file);
@@ -197,13 +203,15 @@ fn main() {
             }
         }
         if winner.is_none() && base_phase == Phase::Ended && !draw_announced {
-            if let Some(team) = timeout_winner(kills) {
+            if let Some(team) = timeout_winner(kills, damage) {
                 winner = Some(team);
                 let line = format!(
-                    "say [AgentWar] WINNER: {} (timeout: pvp kills wolves {} - ravens {})",
+                    "say [AgentWar] WINNER: {} (timeout: pvp kills {}-{}, damage {:.2}-{:.2})",
                     team.as_str(),
                     kills.wolves,
-                    kills.ravens
+                    kills.ravens,
+                    damage.wolves,
+                    damage.ravens
                 );
                 if let Err(error) = console_command(&cfg.horizon, &line) {
                     eprintln!("[aw-referee] timeout winner announce failed: {error}");
@@ -211,8 +219,8 @@ fn main() {
             } else {
                 draw_announced = true;
                 let line = format!(
-                    "say [AgentWar] TIMEOUT: draw (pvp kills wolves {} - ravens {})",
-                    kills.wolves, kills.ravens
+                    "say [AgentWar] TIMEOUT: draw (pvp kills wolves {} - ravens {}, damage wolves {:.2} - ravens {:.2})",
+                    kills.wolves, kills.ravens, damage.wolves, damage.ravens
                 );
                 if let Err(error) = console_command(&cfg.horizon, &line) {
                     eprintln!("[aw-referee] timeout draw announce failed: {error}");
@@ -275,6 +283,10 @@ fn main() {
                 kills: KillStatsDto {
                     wolves: kills.wolves,
                     ravens: kills.ravens,
+                },
+                damage: DamageStatsDto {
+                    wolves: damage.wolves,
+                    ravens: damage.ravens,
                 },
             });
         }

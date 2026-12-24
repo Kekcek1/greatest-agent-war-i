@@ -89,7 +89,7 @@ status_one() {
   if is_running "$pidfile"; then
     state="?"
     if [ -S "$sock" ] && [ -x "$CTL" ]; then
-      state="$(timeout 5 "$CTL" --socket "$sock" --json state 2>/dev/null | head -c 200 || true)"
+      state="$(timeout 5 "$CTL" --socket "$sock" state 2>/dev/null | head -c 200 || true)"
     fi
     echo "$name: UP pid $(cat "$pidfile") socket $sock state ${state:-n/a}"
   else

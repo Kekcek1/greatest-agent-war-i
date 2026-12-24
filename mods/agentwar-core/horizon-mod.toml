@@ -5,6 +5,7 @@ description = "Greatest Agent War I: server-side statistics and event log (death
 authors = ["Kekcek1 / Ai Hub"]
 license = "MIT"
 api = "0.2"
+capabilities = ["registries"]
 side = "server"
 
 [native]

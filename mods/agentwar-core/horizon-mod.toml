@@ -1,0 +1,13 @@
+id = "agentwar_core"
+name = "AgentWar Core"
+version = "0.1.0"
+description = "Greatest Agent War I: server-side statistics and event log (deaths, blocks, chat, sessions) in JSONL."
+authors = ["Kekcek1 / Ai Hub"]
+license = "MIT"
+api = "0.2"
+side = "server"
+
+[native]
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

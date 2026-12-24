@@ -17,3 +17,9 @@ desktop.ini
 *.tmp
 _wip/
 tmp/
+
+# Runtime-конфиги/логи LLM-рантайма и мониторов
+pi/
+state/
+__pycache__/
+*.pyc

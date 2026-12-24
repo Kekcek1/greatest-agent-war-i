@@ -13,10 +13,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    self, BlockChangeCause, BlockChangedByEvent, Flow, HitHost, Holder, Hooks, LevelHost,
-    LevelRandomHost, LivingIncomingDamageEvent, PlayerDiedEvent, PlayerLeavingEvent,
-    PlayerLoggedInEvent, PlayerRespawnedEvent, ServerChatEvent, ServerHost,
+    self, BlockChangeCause, BlockChangedByEvent, Capability, ENTITY_ITEMS, Flow, Holder, Hooks,
+    Host, HostTransaction, Identifier, ItemResource, ItemStack, LevelHost, LevelRandomHost,
+    LevelRef, LivingIncomingDamageEvent, PlayerDiedEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
+    PlayerRespawnedEvent, Recipe, RecipeInput, RecipeMatch, ResourceHandler, ServerChatEvent,
+    ServerHost, Text,
 };
+
+const MAX_CRAFTS: u32 = 64;
+const MAIN_INVENTORY_SLOTS: usize = 36;
+const WORKBENCH_RADIUS: f64 = 4.0;
 
 #[derive(Default)]
 struct AgentWarCore;
@@ -106,10 +112,10 @@ fn emit(kind: &str, actor: Option<&str>, data: &[(&str, String)]) {
 }
 
 fn name_for(uuid: u128) -> String {
-    if let Ok(map) = names().lock() {
-        if let Some(name) = map.get(&uuid) {
-            return name.clone();
-        }
+    if let Ok(map) = names().lock()
+        && let Some(name) = map.get(&uuid)
+    {
+        return name.clone();
     }
     format!("{uuid:032x}")
 }
@@ -140,14 +146,443 @@ fn tribe_of_player(uuid: u128) -> Option<u8> {
         .and_then(|map| map.get(&uuid).and_then(|name| tribe_of_agent(name)))
 }
 
+fn is_agent_name(name: &str) -> bool {
+    name.strip_prefix("Agent")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn display_item_id(id: &Identifier) -> String {
+    let text = id.to_string();
+    text.strip_prefix("minecraft:").unwrap_or(&text).to_string()
+}
+
+struct RecipeLayout {
+    width: u32,
+    height: u32,
+    /// Row-major cells; each holds an index into `Recipe::ingredients`.
+    cells: Vec<Option<usize>>,
+}
+
+/// Reconstruct the crafting grid layout from a recipe definition. Shaped recipes
+/// use the pattern in their file JSON (shrunk to the non-empty bounding box, as
+/// vanilla does); shapeless recipes occupy a 2x2 grid for up to four ingredients
+/// and a 3x3 grid otherwise. Special crafting rules have no fixed result and are
+/// not handled here.
+fn recipe_layout(recipe: &Recipe) -> Option<RecipeLayout> {
+    if recipe.ingredients.is_empty() || recipe.ingredients.len() > 9 {
+        return None;
+    }
+    if let Some(pattern) = recipe.json.get("pattern") {
+        let rows_json = pattern.as_array()?;
+        let mut rows: Vec<Vec<char>> = Vec::with_capacity(rows_json.len());
+        for row in rows_json {
+            rows.push(row.as_str()?.chars().collect());
+        }
+        let raw_height = rows.len();
+        let raw_width = rows.first()?.len();
+        if raw_height == 0 || raw_height > 3 || raw_width == 0 || raw_width > 3 {
+            return None;
+        }
+        if rows.iter().any(|row| row.len() != raw_width) {
+            return None;
+        }
+        let mut min_row = usize::MAX;
+        let mut max_row = 0usize;
+        let mut min_col = usize::MAX;
+        let mut max_col = 0usize;
+        let mut non_empty = 0usize;
+        for (r, row) in rows.iter().enumerate() {
+            for (c, ch) in row.iter().enumerate() {
+                if *ch != ' ' {
+                    min_row = min_row.min(r);
+                    max_row = max_row.max(r);
+                    min_col = min_col.min(c);
+                    max_col = max_col.max(c);
+                    non_empty += 1;
+                }
+            }
+        }
+        if non_empty == 0 || non_empty != recipe.ingredients.len() {
+            return None;
+        }
+        let width = max_col - min_col + 1;
+        let height = max_row - min_row + 1;
+        if width > 3 || height > 3 {
+            return None;
+        }
+        let mut cells = Vec::with_capacity(width * height);
+        let mut ingredient_index = 0usize;
+        for row in rows.iter().take(max_row + 1).skip(min_row) {
+            for ch in row.iter().take(max_col + 1).skip(min_col) {
+                if *ch == ' ' {
+                    cells.push(None);
+                } else {
+                    cells.push(Some(ingredient_index));
+                    ingredient_index += 1;
+                }
+            }
+        }
+        if ingredient_index != recipe.ingredients.len() {
+            return None;
+        }
+        Some(RecipeLayout {
+            width: width as u32,
+            height: height as u32,
+            cells,
+        })
+    } else {
+        let count = recipe.ingredients.len();
+        let side = if count <= 4 { 2u32 } else { 3u32 };
+        let slot_count = (side * side) as usize;
+        let cells = (0..slot_count).map(|i| (i < count).then_some(i)).collect();
+        Some(RecipeLayout {
+            width: side,
+            height: side,
+            cells,
+        })
+    }
+}
+
+struct InventorySlot {
+    index: usize,
+    resource: ItemResource,
+    amount: u32,
+}
+
+struct Consume {
+    index: usize,
+    resource: ItemResource,
+    amount: u32,
+}
+
+struct CraftPlan {
+    /// Representative resource for each occupied grid cell.
+    grid: Vec<Option<ItemResource>>,
+    consumes: Vec<Consume>,
+}
+
+enum CraftFailure {
+    InventoryFull,
+    IngredientsChanged,
+}
+
+/// Allocate `crafts` repetitions of each recipe cell from the player's main
+/// inventory. Each matching ingredient consumes `crafts` items; the first
+/// matching resource per cell forms the representative grid passed to the
+/// engine's recipe matcher.
+fn plan_craft(
+    recipe: &Recipe,
+    layout: &RecipeLayout,
+    inventory: &[InventorySlot],
+    host: &dyn Host,
+    crafts: u32,
+) -> Option<CraftPlan> {
+    let mut remaining: Vec<u32> = inventory.iter().map(|slot| slot.amount).collect();
+    let mut used: Vec<u32> = vec![0; inventory.len()];
+    let mut grid = Vec::with_capacity(layout.cells.len());
+    for cell in &layout.cells {
+        let Some(ingredient_index) = *cell else {
+            grid.push(None);
+            continue;
+        };
+        let ingredient = recipe.ingredients.get(ingredient_index)?;
+        let mut need = crafts;
+        let mut representative: Option<ItemResource> = None;
+        while need > 0 {
+            let (slot_index, slot) = inventory.iter().enumerate().find(|(i, slot)| {
+                remaining[*i] > 0 && ingredient.test(host, slot.resource.as_stack())
+            })?;
+            let take = need.min(remaining[slot_index]);
+            if take == 0 {
+                return None;
+            }
+            remaining[slot_index] -= take;
+            used[slot_index] += take;
+            need -= take;
+            if representative.is_none() {
+                representative = Some(slot.resource.clone());
+            }
+        }
+        grid.push(representative);
+    }
+    let consumes = inventory
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let amount = used[i];
+            (amount > 0).then(|| Consume {
+                index: slot.index,
+                resource: slot.resource.clone(),
+                amount,
+            })
+        })
+        .collect();
+    Some(CraftPlan { grid, consumes })
+}
+
+fn crafting_table_near(host: &dyn Host, level: LevelRef, pos: [f64; 3]) -> bool {
+    let base = [
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    ];
+    let radius = WORKBENCH_RADIUS as i32;
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                let block_pos = [base[0] + dx, base[1] + dy, base[2] + dz];
+                let center = [
+                    block_pos[0] as f64 + 0.5,
+                    block_pos[1] as f64 + 0.5,
+                    block_pos[2] as f64 + 0.5,
+                ];
+                let dist_sq = (center[0] - pos[0]).powi(2)
+                    + (center[1] - pos[1]).powi(2)
+                    + (center[2] - pos[2]).powi(2);
+                if dist_sq > WORKBENCH_RADIUS * WORKBENCH_RADIUS {
+                    continue;
+                }
+                if let Some(block) = level.block(host, block_pos)
+                    && block.id(host) == "minecraft:crafting_table"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn execute_craft(
+    host: &mut dyn ServerHost,
+    items: &Capability<dyn ResourceHandler<ItemResource>>,
+    matched: &RecipeMatch,
+    plan: &CraftPlan,
+    crafts: u32,
+) -> Result<(), CraftFailure> {
+    let Some(total_output) = matched.output.count().checked_mul(crafts) else {
+        return Err(CraftFailure::InventoryFull);
+    };
+    let mut remainders: Vec<(ItemResource, u32)> = Vec::new();
+    for stack in matched.remainders.iter().flatten() {
+        let Some(amount) = stack.count().checked_mul(crafts) else {
+            return Err(CraftFailure::InventoryFull);
+        };
+        remainders.push((ItemResource::of(stack), amount));
+    }
+    let output_resource = ItemResource::of(&matched.output);
+    host.transaction(|host, tx| -> Result<(), CraftFailure> {
+        for consume in &plan.consumes {
+            let extracted =
+                items.extract(host, tx, consume.index, &consume.resource, consume.amount);
+            if extracted != consume.amount {
+                return Err(CraftFailure::IngredientsChanged);
+            }
+        }
+        if items.insert_any(host, tx, &output_resource, total_output) != total_output {
+            return Err(CraftFailure::InventoryFull);
+        }
+        for (resource, amount) in &remainders {
+            if items.insert_any(host, tx, resource, *amount) != *amount {
+                return Err(CraftFailure::InventoryFull);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn handle_craft_command(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    username: &str,
+    args: &str,
+) -> String {
+    const PREFIX: &str = "[craft]";
+    if !is_agent_name(username) {
+        return format!("{PREFIX} only agent players (AgentNN) can craft");
+    }
+    let mut parts = args.split_whitespace();
+    let Some(item_arg) = parts.next() else {
+        return format!("{PREFIX} usage: !craft <item> [count]");
+    };
+    let count_arg = parts.next();
+    if parts.next().is_some() {
+        return format!("{PREFIX} usage: !craft <item> [count]");
+    }
+    let crafts = match count_arg {
+        None => 1u32,
+        Some(text) => match text.parse::<u32>() {
+            Ok(0) | Err(_) => {
+                return format!("{PREFIX} count must be a number from 1 to {MAX_CRAFTS}");
+            }
+            Ok(value) if value > MAX_CRAFTS => {
+                return format!("{PREFIX} too many: at most {MAX_CRAFTS} crafts at once");
+            }
+            Ok(value) => value,
+        },
+    };
+    let lowered = item_arg.to_ascii_lowercase();
+    let item_id_text = if lowered.contains(':') {
+        lowered
+    } else {
+        format!("minecraft:{lowered}")
+    };
+    let Ok(item_id) = Identifier::parse(&item_id_text) else {
+        return format!("{PREFIX} unknown item: {item_arg}");
+    };
+    let display = display_item_id(&item_id);
+    let Some(player) = host.player(uuid) else {
+        return format!("{PREFIX} player not found");
+    };
+    let Some(level) = player.level(&*host) else {
+        return format!("{PREFIX} cannot find your level");
+    };
+    let Some(player_pos) = player.entity().position(&*host) else {
+        return format!("{PREFIX} cannot determine your position");
+    };
+    let Some(target_key) = host.item_key(&item_id) else {
+        return format!("{PREFIX} unknown item: {item_arg}");
+    };
+    let Ok(crafting_type) = Identifier::parse("minecraft:crafting") else {
+        return format!("{PREFIX} crafting unavailable");
+    };
+    let recipes = host.recipes_of_type("minecraft:crafting");
+    let Some(items) = player.entity().capability(host, &ENTITY_ITEMS, ()) else {
+        return format!("{PREFIX} cannot access your inventory");
+    };
+
+    // Snapshot the main inventory (0..36; hotbar 0..9 first) before planning.
+    let inventory_size = items.size(host).min(MAIN_INVENTORY_SLOTS);
+    let mut inventory = Vec::new();
+    for index in 0..inventory_size {
+        let Some(resource) = items.resource(host, index) else {
+            continue;
+        };
+        let amount = items.amount(host, index);
+        if amount > 0 {
+            inventory.push(InventorySlot {
+                index,
+                resource,
+                amount,
+            });
+        }
+    }
+
+    let mut found_recipe = false;
+    let mut saw_supported_shape = false;
+    let mut saw_shape = false;
+    let mut saw_need_table = false;
+    let mut lookup_error = false;
+    let mut table_near: Option<bool> = None;
+
+    for recipe in recipes.iter() {
+        if !recipe
+            .results
+            .iter()
+            .any(|stack| stack.item() == target_key)
+        {
+            continue;
+        }
+        found_recipe = true;
+        let Some(layout) = recipe_layout(recipe) else {
+            continue;
+        };
+        saw_supported_shape = true;
+        let needs_table = layout.width.max(layout.height) > 2;
+        if needs_table {
+            let near = *table_near.get_or_insert_with(|| {
+                let host_ref: &dyn Host = &*host;
+                crafting_table_near(host_ref, level, player_pos)
+            });
+            if !near {
+                saw_need_table = true;
+                continue;
+            }
+        }
+        saw_shape = true;
+        let plan = {
+            let host_ref: &dyn Host = &*host;
+            plan_craft(recipe, &layout, &inventory, host_ref, crafts)
+        };
+        let Some(plan) = plan else {
+            continue;
+        };
+        let slots: Vec<Option<ItemStack>> = plan
+            .grid
+            .iter()
+            .map(|resource| {
+                resource
+                    .as_ref()
+                    .map(|resource| resource.as_stack().clone())
+            })
+            .collect();
+        let input = RecipeInput::Crafting {
+            width: layout.width,
+            height: layout.height,
+            slots,
+        };
+        let matched = {
+            let host_ref: &dyn Host = &*host;
+            level.recipe_for(host_ref, &crafting_type, &input)
+        };
+        let matched = match matched {
+            Ok(Some(matched)) => matched,
+            Ok(None) => continue,
+            Err(_) => {
+                lookup_error = true;
+                continue;
+            }
+        };
+        if matched.output.item() != target_key {
+            continue;
+        }
+        let Some(total_output) = matched.output.count().checked_mul(crafts) else {
+            return format!("{PREFIX} too many items in one craft");
+        };
+        match execute_craft(host, &items, &matched, &plan, crafts) {
+            Ok(()) => {
+                if crafts == 1 {
+                    return format!("{PREFIX} crafted {total_output}x {display}");
+                }
+                return format!("{PREFIX} crafted {total_output}x {display} ({crafts} crafts)");
+            }
+            Err(CraftFailure::InventoryFull) => {
+                return format!("{PREFIX} not enough inventory space; nothing crafted");
+            }
+            Err(CraftFailure::IngredientsChanged) => {
+                return format!("{PREFIX} ingredients changed during crafting; nothing crafted");
+            }
+        }
+    }
+
+    if saw_need_table && !saw_shape {
+        format!("{PREFIX} need a crafting table within 4 blocks for {display} (3x3 recipe)")
+    } else if saw_shape {
+        if lookup_error {
+            format!("{PREFIX} crafting lookup failed for {display}")
+        } else {
+            format!("{PREFIX} not enough ingredients for {display}")
+        }
+    } else if !found_recipe || !saw_supported_shape {
+        format!("{PREFIX} no supported crafting recipe for {display}")
+    } else {
+        format!("{PREFIX} not enough ingredients for {display}")
+    }
+}
+
 #[mod_api::horizon_mod]
 impl Hooks for AgentWarCore {
-    fn server_chat(&self, _host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
-        emit(
-            "chat",
-            Some(event.username),
-            &[("text", js(event.raw_text))],
-        );
+    fn server_chat(&self, host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
+        let username = event.username;
+        let raw_text = event.raw_text;
+        let uuid = event.player;
+        emit("chat", Some(username), &[("text", js(raw_text))]);
+        if let Some(rest) = raw_text.trim_start().strip_prefix("!craft")
+            && (rest.is_empty() || rest.chars().next().is_some_and(|c| c.is_whitespace()))
+        {
+            let reply = handle_craft_command(host, uuid, username, rest.trim());
+            event.replies.push(Text::literal(reply));
+        }
         Flow::Continue
     }
 

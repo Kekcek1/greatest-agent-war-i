@@ -1,0 +1,9 @@
+[package]
+name = "aw-dto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Greatest Agent War I: JSON data contracts (status, events)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,16 @@
+[package]
+name = "aw-referee"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Greatest Agent War I: external referee (phase timer, agent heartbeat, status/events)"
+
+[[bin]]
+name = "agentwar-referee"
+path = "src/main.rs"
+
+[dependencies]
+aw-domain = { path = "../domain" }
+aw-dto = { path = "../dto" }
+aw-usecase = { path = "../usecase" }
+aw-adapter-horizon = { path = "../adapter-horizon" }

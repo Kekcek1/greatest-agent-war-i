@@ -1,0 +1,8 @@
+[package]
+name = "aw-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Greatest Agent War I: pure domain rules (no IO)"
+
+[dependencies]

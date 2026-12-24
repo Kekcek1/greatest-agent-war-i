@@ -1,0 +1,195 @@
+//! Thin adapters: shell out to `horizon-ctl`/`horizon-server` and write JSON files.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone)]
+pub struct HorizonConfig {
+    pub ctl_path: String,
+    pub socket_dir: String,
+    pub server_bin: String,
+    pub server_dir: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub ok: bool,
+    pub status: String,
+    pub health: Option<f64>,
+    pub error: Option<String>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn socket_path(cfg: &HorizonConfig, agent: &str) -> String {
+    let suffix = agent
+        .strip_prefix("Agent")
+        .unwrap_or(agent)
+        .to_ascii_lowercase();
+    format!(
+        "{}/agent{}.sock",
+        cfg.socket_dir.trim_end_matches('/'),
+        suffix
+    )
+}
+
+fn find_number(value: &Value, keys: &[&str]) -> Option<f64> {
+    if let Some(object) = value.as_object() {
+        for key in keys {
+            if let Some(found) = object.get(*key) {
+                if let Some(number) = found.as_f64() {
+                    return Some(number);
+                }
+                if let Some(number) = found.as_i64() {
+                    return Some(number as f64);
+                }
+            }
+        }
+        for child in object.values() {
+            if let Some(number) = find_number(child, keys) {
+                return Some(number);
+            }
+        }
+    } else if let Some(array) = value.as_array() {
+        for child in array {
+            if let Some(number) = find_number(child, keys) {
+                return Some(number);
+            }
+        }
+    }
+    None
+}
+
+fn find_string(value: &Value, keys: &[&str]) -> Option<String> {
+    if let Some(object) = value.as_object() {
+        for key in keys {
+            if let Some(found) = object.get(*key)
+                && let Some(text) = found.as_str()
+            {
+                return Some(text.to_string());
+            }
+        }
+        for child in object.values() {
+            if let Some(text) = find_string(child, keys) {
+                return Some(text);
+            }
+        }
+    } else if let Some(array) = value.as_array() {
+        for child in array {
+            if let Some(text) = find_string(child, keys) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// `horizon-ctl --socket <sock> state` → JSON (without any `--json` flag).
+pub fn probe_agent(cfg: &HorizonConfig, agent: &str) -> ProbeResult {
+    let socket = socket_path(cfg, agent);
+    let output = match Command::new(&cfg.ctl_path)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("state")
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return ProbeResult {
+                ok: false,
+                status: "disconnected".to_string(),
+                health: None,
+                error: Some(format!("spawn {}: {error}", cfg.ctl_path)),
+            };
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return ProbeResult {
+            ok: false,
+            status: "disconnected".to_string(),
+            health: None,
+            error: Some(format!("horizon-ctl state failed: {detail}")),
+        };
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: Value = match serde_json::from_str(stdout.trim()) {
+        Ok(value) => value,
+        Err(error) => {
+            return ProbeResult {
+                ok: false,
+                status: "error".to_string(),
+                health: None,
+                error: Some(format!("state JSON: {error}")),
+            };
+        }
+    };
+    let status = find_string(&value, &["screen", "gamemode"])
+        .or_else(|| find_string(&value, &["status"]))
+        .unwrap_or_else(|| "playing".to_string());
+    let health = find_number(&value, &["health", "hp"]);
+    ProbeResult {
+        ok: true,
+        status,
+        health,
+        error: None,
+    }
+}
+
+/// Консоль сервера: `horizon-server --dir <server_dir> cmd <...>`.
+pub fn console_command(cfg: &HorizonConfig, line: &str) -> Result<String, String> {
+    let mut command = Command::new(&cfg.server_bin);
+    command.arg("--dir").arg(&cfg.server_dir).arg("cmd");
+    for token in line.split_whitespace() {
+        command.arg(token);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("spawn {}: {error}", cfg.server_bin))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "console failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+pub fn write_json_atomic<T: Serialize>(path: &str, value: &T) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("mkdir {}: {error}", parent.display()))?;
+    }
+    let temporary = format!("{path}.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| format!("json: {error}"))?;
+    fs::write(&temporary, bytes).map_err(|error| format!("write {temporary}: {error}"))?;
+    fs::rename(&temporary, path).map_err(|error| format!("rename {temporary}: {error}"))
+}
+
+pub fn append_jsonl<T: Serialize>(path: &str, value: &T) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("mkdir {}: {error}", parent.display()))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("open {path}: {error}"))?;
+    let line = serde_json::to_string(value).map_err(|error| format!("json: {error}"))?;
+    writeln!(file, "{line}").map_err(|error| format!("write {path}: {error}"))
+}

@@ -1,6 +1,6 @@
 # Greatest Agent War I
 
-**Версия:** `v0.3.5` (SemVer; см. `VERSION`).
+**Версия:** `v0.4.0` (SemVer; см. `VERSION`).
 
 Проект «Величайшая война агентов» в Minecraft. Здесь хранятся план, правила, промты и материалы для YouTube.
 
@@ -19,6 +19,8 @@
 
 | Путь | Назначение |
 |---|---|
+| [`mods/agentwar-core/`](mods/agentwar-core/README.md) | Native `.hmod` (Rust): JSONL-лог событий сервера (join/leave/chat/death/respawn/block_break/block_place) |
+| [`referee/`](referee/README.md) | Rust-режиссёр (clean architecture): опрос сокетов, heartbeat/status для хилого, фазы, события; MVP |
 | [`docs/PLAN.md`](docs/PLAN.md) | Архитектура, фазы матча, этапы, риски, поправка на Horizon |
 | [`docs/RULES.md`](docs/RULES.md) | Черновик регламента v0.1: племена, фазы, победа, запреты, вопросы к согласованию |
 | [`docs/COMMS.md`](docs/COMMS.md) | Разбор `agent-tg-team`, фактическая переписка и схема связи агентов |

@@ -1,0 +1,260 @@
+//! Pure use cases: no IO. Adapters translate these structures to Horizon/JSON.
+
+use std::collections::{HashMap, HashSet};
+
+use aw_domain::{Phase, PhaseSchedule, PhaseView, Team, fixed_phase_view, team_for_agent};
+use aw_dto::{AgentStatus, RefereeEvent, ServerStatus, StatusSnapshot};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSpec {
+    pub name: String,
+    pub team: Team,
+}
+
+pub fn default_agents() -> Vec<AgentSpec> {
+    [
+        "Agent01", "Agent02", "Agent03", "Agent04", "Agent05", "Agent06", "Agent07", "Agent08",
+    ]
+    .into_iter()
+    .map(|name| AgentSpec {
+        name: name.to_string(),
+        team: team_for_agent(name).unwrap_or(Team::Wolves),
+    })
+    .collect()
+}
+
+pub fn parse_agents(raw: &str) -> Vec<AgentSpec> {
+    let mut result = Vec::new();
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        if token.is_empty() {
+            continue;
+        }
+        let team = team_for_agent(token).unwrap_or(Team::Wolves);
+        result.push(AgentSpec {
+            name: token.to_string(),
+            team,
+        });
+    }
+    if result.is_empty() {
+        default_agents()
+    } else {
+        result
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentProbe {
+    pub name: String,
+    pub team: Team,
+    pub ok: bool,
+    pub status: String,
+    pub health: Option<f64>,
+    pub error: Option<String>,
+    pub last_ok_ms: Option<u64>,
+    pub now_ms: u64,
+}
+
+pub fn build_snapshot(
+    now_ms: u64,
+    phase: &str,
+    server_ok: bool,
+    server_error: Option<String>,
+    probes: &[AgentProbe],
+) -> StatusSnapshot {
+    let agents = probes
+        .iter()
+        .map(|probe| AgentStatus {
+            name: probe.name.clone(),
+            team: probe.team.as_str().to_string(),
+            alive: true,
+            status: probe.status.clone(),
+            health: probe.health,
+            last_heartbeat: probe.last_ok_ms.unwrap_or(now_ms),
+        })
+        .collect();
+    StatusSnapshot {
+        updated_at: now_ms,
+        phase: phase.to_string(),
+        server: ServerStatus {
+            ok: server_ok,
+            error: server_error,
+        },
+        agents,
+    }
+}
+
+pub fn phase_for(schedule: Option<&PhaseSchedule>, fixed: Phase, now_ms: u64) -> PhaseView {
+    match schedule {
+        Some(schedule) => schedule.phase_at(now_ms),
+        None => fixed_phase_view(fixed),
+    }
+}
+
+/// Отслеживает изменения фаз и статусов, чтобы писать события в referee.jsonl.
+#[derive(Debug, Default)]
+pub struct TransitionTracker {
+    phase: Option<String>,
+    statuses: HashMap<String, String>,
+    errors: HashSet<String>,
+}
+
+impl TransitionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe(
+        &mut self,
+        now_ms: u64,
+        phase: &str,
+        probes: &[AgentProbe],
+    ) -> Vec<RefereeEvent> {
+        let mut events = Vec::new();
+        if self.phase.as_deref() != Some(phase) {
+            events.push(RefereeEvent {
+                ts: now_ms,
+                phase: phase.to_string(),
+                kind: "phase".to_string(),
+                actor: None,
+                text: Some(phase.to_string()),
+            });
+            self.phase = Some(phase.to_string());
+        }
+        for probe in probes {
+            let status = if probe.ok {
+                probe.status.clone()
+            } else {
+                "disconnected".to_string()
+            };
+            let previous = self.statuses.insert(probe.name.clone(), status.clone());
+            if previous.as_deref() != Some(status.as_str()) {
+                events.push(RefereeEvent {
+                    ts: now_ms,
+                    phase: phase.to_string(),
+                    kind: "agent_status".to_string(),
+                    actor: Some(probe.name.clone()),
+                    text: Some(status.clone()),
+                });
+            }
+            if !probe.ok {
+                let error = probe
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "probe failed".to_string());
+                if self.errors.insert(format!("{}|{}", probe.name, error)) {
+                    events.push(RefereeEvent {
+                        ts: now_ms,
+                        phase: phase.to_string(),
+                        kind: "agent_error".to_string(),
+                        actor: Some(probe.name.clone()),
+                        text: Some(error),
+                    });
+                }
+            } else {
+                self.errors
+                    .retain(|key| !key.starts_with(&format!("{}|", probe.name)));
+            }
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(name: &str, ok: bool, status: &str, health: Option<f64>) -> AgentProbe {
+        AgentProbe {
+            name: name.to_string(),
+            team: team_for_agent(name).unwrap_or(Team::Wolves),
+            ok,
+            status: status.to_string(),
+            health,
+            error: if ok {
+                None
+            } else {
+                Some("socket timeout".to_string())
+            },
+            last_ok_ms: Some(1_000),
+            now_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn snapshot_matches_healer_contract() {
+        let probes = vec![
+            probe("Agent01", true, "playing", Some(20.0)),
+            probe("Agent05", false, "error", None),
+        ];
+        let snapshot = build_snapshot(2_000, "peace", true, None, &probes);
+        assert_eq!(snapshot.updated_at, 2_000);
+        assert_eq!(snapshot.phase, "peace");
+        assert!(snapshot.server.ok);
+        assert_eq!(snapshot.agents.len(), 2);
+        assert_eq!(snapshot.agents[0].team, "wolves");
+        assert_eq!(snapshot.agents[0].health, Some(20.0));
+        assert_eq!(snapshot.agents[0].last_heartbeat, 1_000);
+        assert_eq!(snapshot.agents[1].team, "ravens");
+        assert_eq!(snapshot.agents[1].status, "error");
+    }
+
+    #[test]
+    fn tracker_emits_only_changes() {
+        let mut tracker = TransitionTracker::new();
+        let first = tracker.observe(
+            100,
+            "peace",
+            &[probe("Agent01", true, "playing", Some(20.0))],
+        );
+        assert!(first.iter().any(|e| e.kind == "phase"));
+        assert!(first.iter().any(|e| e.kind == "agent_status"));
+        let second = tracker.observe(
+            200,
+            "peace",
+            &[probe("Agent01", true, "playing", Some(20.0))],
+        );
+        assert!(second.is_empty(), "no changes expected: {second:?}");
+        let third = tracker.observe(300, "war", &[probe("Agent01", false, "error", None)]);
+        assert!(
+            third
+                .iter()
+                .any(|e| e.kind == "phase" && e.text.as_deref() == Some("war"))
+        );
+        assert!(
+            third
+                .iter()
+                .any(|e| e.kind == "agent_status" && e.text.as_deref() == Some("disconnected"))
+        );
+        assert!(third.iter().any(|e| e.kind == "agent_error"));
+        let fourth = tracker.observe(400, "war", &[probe("Agent01", false, "error", None)]);
+        assert!(fourth.is_empty(), "errors deduplicated: {fourth:?}");
+    }
+
+    #[test]
+    fn phase_selection_supports_fixed_and_schedule() {
+        let fixed = phase_for(None, Phase::War, 0);
+        assert_eq!(
+            fixed,
+            PhaseView {
+                phase: Phase::War,
+                ends_at_ms: None
+            }
+        );
+        let schedule = PhaseSchedule {
+            match_start_ms: 0,
+            peace_ms: 10,
+            war_ms: 20,
+        };
+        let view = phase_for(Some(&schedule), Phase::Peace, 15);
+        assert_eq!(view.phase, Phase::War);
+        assert_eq!(view.ends_at_ms, Some(30));
+    }
+
+    #[test]
+    fn agents_parse_defaults_and_custom() {
+        assert_eq!(default_agents().len(), 8);
+        let custom = parse_agents("Agent01, Agent02");
+        assert_eq!(custom.len(), 2);
+        assert_eq!(parse_agents("").len(), 8);
+    }
+}

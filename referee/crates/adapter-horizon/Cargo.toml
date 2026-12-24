@@ -1,0 +1,10 @@
+[package]
+name = "aw-adapter-horizon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Greatest Agent War I: thin Horizon CLI/file adapters"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

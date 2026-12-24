@@ -180,6 +180,51 @@ pub fn write_json_atomic<T: Serialize>(path: &str, value: &T) -> Result<(), Stri
     fs::rename(&temporary, path).map_err(|error| format!("rename {temporary}: {error}"))
 }
 
+/// Читает `events.jsonl` мода (`agentwar-core`) и возвращает события ломания кроватей.
+pub fn read_bed_breaks(path: &str) -> Vec<aw_domain::BedBreakEvent> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let mut result = Vec::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("block_break") {
+            continue;
+        }
+        let Some(actor) = value.get("actor").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(data) = value.get("data") else {
+            continue;
+        };
+        let Some(block) = data.get("block").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(pos_value) = data.get("pos").and_then(Value::as_array) else {
+            continue;
+        };
+        if pos_value.len() != 3 {
+            continue;
+        }
+        let (Some(x), Some(y), Some(z)) = (
+            pos_value[0].as_i64(),
+            pos_value[1].as_i64(),
+            pos_value[2].as_i64(),
+        ) else {
+            continue;
+        };
+        result.push(aw_domain::BedBreakEvent {
+            actor: actor.to_string(),
+            block: block.to_string(),
+            pos: [x as i32, y as i32, z as i32],
+        });
+    }
+    result
+}
+
 pub fn append_jsonl<T: Serialize>(path: &str, value: &T) -> Result<(), String> {
     if let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent)

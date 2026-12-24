@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use aw_domain::{Phase, PhaseSchedule, PhaseView, Team, fixed_phase_view, team_for_agent};
+use aw_domain::{
+    BedBreakEvent, BedPositions, Phase, PhaseSchedule, PhaseView, Team, fixed_phase_view,
+    team_for_agent,
+};
 use aw_dto::{AgentStatus, RefereeEvent, ServerStatus, StatusSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,12 +78,41 @@ pub fn build_snapshot(
     StatusSnapshot {
         updated_at: now_ms,
         phase: phase.to_string(),
+        winner: None,
+        bed_pos: None,
         server: ServerStatus {
             ok: server_ok,
             error: server_error,
         },
         agents,
     }
+}
+
+/// Победа в «Войне»: ломание кровати противника (`block_break` в её координатах).
+/// Взрыв/лаву без игрока-инициатора решает владелец/режиссёр вручную.
+pub fn bed_winner(
+    events: &[BedBreakEvent],
+    beds: &BedPositions,
+    phase_is_war: bool,
+) -> Option<Team> {
+    if !phase_is_war {
+        return None;
+    }
+    let is_bed = |block: &str| block == "minecraft:bed" || block.ends_with("_bed");
+    for event in events {
+        if !is_bed(&event.block) {
+            continue;
+        }
+        let Some(actor_team) = team_for_agent(&event.actor) else {
+            continue;
+        };
+        match actor_team {
+            Team::Wolves if beds.ravens == Some(event.pos) => return Some(Team::Wolves),
+            Team::Ravens if beds.wolves == Some(event.pos) => return Some(Team::Ravens),
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn phase_for(schedule: Option<&PhaseSchedule>, fixed: Phase, now_ms: u64) -> PhaseView {
@@ -248,6 +280,39 @@ mod tests {
         let view = phase_for(Some(&schedule), Phase::Peace, 15);
         assert_eq!(view.phase, Phase::War);
         assert_eq!(view.ends_at_ms, Some(30));
+    }
+
+    #[test]
+    fn bed_winner_only_in_war_and_only_enemy_bed() {
+        let beds = BedPositions {
+            wolves: Some([10, 64, 10]),
+            ravens: Some([-10, 64, -10]),
+        };
+        let break_raven_bed = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [-10, 64, -10],
+        };
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&break_raven_bed), &beds, false),
+            None
+        );
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&break_raven_bed), &beds, true),
+            Some(Team::Wolves)
+        );
+        let own_bed = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [10, 64, 10],
+        };
+        assert_eq!(bed_winner(&[own_bed], &beds, true), None);
+        let wrong_block = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:stone".to_string(),
+            pos: [-10, 64, -10],
+        };
+        assert_eq!(bed_winner(&[wrong_block], &beds, true), None);
     }
 
     #[test]

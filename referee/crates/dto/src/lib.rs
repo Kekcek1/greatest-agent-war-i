@@ -21,12 +21,24 @@ pub struct ServerStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BedPositionsDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wolves: Option<[i32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ravens: Option<[i32; 3]>,
+}
+
 /// Формат `~/aw/state/agents-status.json`; его читает WarHealer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StatusSnapshot {
     #[serde(rename = "updatedAt")]
     pub updated_at: u64,
     pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "bed_pos")]
+    pub bed_pos: Option<BedPositionsDto>,
     pub server: ServerStatus,
     pub agents: Vec<AgentStatus>,
 }

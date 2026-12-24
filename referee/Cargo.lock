@@ -6,6 +6,7 @@ version = 4
 name = "aw-adapter-horizon"
 version = "0.1.0"
 dependencies = [
+ "aw-domain",
  "serde",
  "serde_json",
 ]

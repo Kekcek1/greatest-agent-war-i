@@ -1,4 +1,4 @@
-//! Controller: env config → probes → pure use cases → status/events/console announcements.
+//! Controller: env config → probes/bed events → pure use cases → status/events/console announcements.
 
 use std::collections::HashMap;
 use std::env;
@@ -6,11 +6,13 @@ use std::thread;
 use std::time::Duration;
 
 use aw_adapter_horizon::{
-    HorizonConfig, append_jsonl, console_command, now_ms, probe_agent, write_json_atomic,
+    HorizonConfig, append_jsonl, console_command, now_ms, probe_agent, read_bed_breaks,
+    write_json_atomic,
 };
-use aw_domain::{Phase, PhaseSchedule};
+use aw_domain::{BedPositions, Phase, PhaseSchedule, Team};
+use aw_dto::BedPositionsDto;
 use aw_usecase::{
-    AgentProbe, AgentSpec, TransitionTracker, build_snapshot, parse_agents, phase_for,
+    AgentProbe, AgentSpec, TransitionTracker, bed_winner, build_snapshot, parse_agents, phase_for,
 };
 
 #[derive(Debug, Clone)]
@@ -18,10 +20,12 @@ struct Config {
     horizon: HorizonConfig,
     status_file: String,
     referee_file: String,
+    game_events_file: String,
     tick_ms: u64,
     schedule: Option<PhaseSchedule>,
     fixed_phase: Phase,
     agents: Vec<AgentSpec>,
+    beds: BedPositions,
     once: bool,
     announce: bool,
 }
@@ -51,6 +55,20 @@ fn env_bool(name: &str, fallback: bool) -> bool {
     }
 }
 
+fn env_pos(name: &str) -> Option<[i32; 3]> {
+    let raw = env::var(name).ok()?;
+    let parts: Vec<i32> = raw
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<i32>().ok())
+        .collect();
+    if parts.len() == 3 {
+        Some([parts[0], parts[1], parts[2]])
+    } else {
+        None
+    }
+}
+
 fn load_config() -> Config {
     let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
     let default_state = format!("{home}/aw/state");
@@ -63,6 +81,10 @@ fn load_config() -> Config {
         "AW_REFEREE_FILE",
         &format!("{}/referee.jsonl", state_dir.trim_end_matches('/')),
     );
+    let game_events_file = env_or(
+        "AW_GAME_EVENTS_FILE",
+        &format!("{}/events.jsonl", state_dir.trim_end_matches('/')),
+    );
     let horizon = HorizonConfig {
         ctl_path: env_or(
             "AW_CTL",
@@ -73,6 +95,10 @@ fn load_config() -> Config {
         server_dir: env_or("AW_SERVER_DIR", &format!("{home}/aw/aw-poc/server")),
     };
     let agents = parse_agents(&env_or("AW_AGENTS", ""));
+    let beds = BedPositions {
+        wolves: env_pos("AW_BED_WOLVES"),
+        ravens: env_pos("AW_BED_RAVENS"),
+    };
     let schedule = env::var("AW_MATCH_START")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -86,10 +112,12 @@ fn load_config() -> Config {
         horizon,
         status_file,
         referee_file,
+        game_events_file,
         tick_ms: env_parse::<u64>("AW_TICK_MS", 2_000).max(250),
         schedule,
         fixed_phase,
         agents,
+        beds,
         once: env::args().any(|arg| arg == "--once") || env_bool("AW_ONCE", false),
         announce: env_bool("AW_ANNOUNCE", true),
     }
@@ -98,7 +126,7 @@ fn load_config() -> Config {
 fn main() {
     let cfg = load_config();
     eprintln!(
-        "[aw-referee] start: agents={} status={} referee={} tick={}ms schedule={} phase={}",
+        "[aw-referee] start: agents={} status={} referee={} tick={}ms schedule={} phase={} beds={}/{}",
         cfg.agents.len(),
         cfg.status_file,
         cfg.referee_file,
@@ -108,18 +136,39 @@ fn main() {
         } else {
             "fixed"
         },
-        cfg.fixed_phase.as_str()
+        cfg.fixed_phase.as_str(),
+        cfg.beds.wolves.is_some(),
+        cfg.beds.ravens.is_some()
     );
 
     let mut last_ok: HashMap<String, u64> = HashMap::new();
     let mut tracker = TransitionTracker::new();
     let mut last_phase: Option<String> = None;
     let mut tick_count: u64 = 0;
+    let mut winner: Option<Team> = None;
 
     loop {
         let now = now_ms();
-        let phase_view = phase_for(cfg.schedule.as_ref(), cfg.fixed_phase, now);
-        let phase = phase_view.phase.as_str();
+        let base_phase = phase_for(cfg.schedule.as_ref(), cfg.fixed_phase, now).phase;
+
+        if winner.is_none() && base_phase == Phase::War {
+            let breaks = read_bed_breaks(&cfg.game_events_file);
+            if let Some(team) = bed_winner(&breaks, &cfg.beds, true) {
+                winner = Some(team);
+                let line = format!(
+                    "say [AgentWar] WINNER: {} (enemy bed broken)",
+                    team.as_str()
+                );
+                if let Err(error) = console_command(&cfg.horizon, &line) {
+                    eprintln!("[aw-referee] winner announce failed: {error}");
+                }
+            }
+        }
+        let phase = if winner.is_some() {
+            "ended"
+        } else {
+            base_phase.as_str()
+        };
 
         let mut probes: Vec<AgentProbe> = Vec::with_capacity(cfg.agents.len());
         for spec in &cfg.agents {
@@ -146,7 +195,12 @@ fn main() {
         } else {
             probes.first().and_then(|probe| probe.error.clone())
         };
-        let snapshot = build_snapshot(now, phase, server_ok, server_error, &probes);
+        let mut snapshot = build_snapshot(now, phase, server_ok, server_error, &probes);
+        snapshot.bed_pos = Some(BedPositionsDto {
+            wolves: cfg.beds.wolves,
+            ravens: cfg.beds.ravens,
+        });
+        snapshot.winner = winner.map(|team| team.as_str().to_string());
         if let Err(error) = write_json_atomic(&cfg.status_file, &snapshot) {
             eprintln!("[aw-referee] status write failed: {error}");
         }
@@ -175,10 +229,11 @@ fn main() {
         if cfg.once {
             break;
         }
-        if tick_count % 30 == 0 {
+        if tick_count.is_multiple_of(30) {
             eprintln!(
-                "[aw-referee] tick={tick_count} phase={phase} online={online}/{} status={}",
+                "[aw-referee] tick={tick_count} phase={phase} online={online}/{} winner={} status={}",
                 cfg.agents.len(),
+                winner.map(Team::as_str).unwrap_or("-"),
                 cfg.status_file
             );
         }

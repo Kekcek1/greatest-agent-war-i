@@ -94,6 +94,19 @@ pub fn fixed_phase_view(phase: Phase) -> PhaseView {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BedPositions {
+    pub wolves: Option<[i32; 3]>,
+    pub ravens: Option<[i32; 3]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BedBreakEvent {
+    pub actor: String,
+    pub block: String,
+    pub pos: [i32; 3],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -149,6 +149,25 @@ pub fn probe_agent(cfg: &HorizonConfig, agent: &str) -> ProbeResult {
     }
 }
 
+/// `horizon-ctl --socket <sock> respawn` — вернуть агента в игру после смерти.
+pub fn respawn_agent(cfg: &HorizonConfig, agent: &str) -> Result<String, String> {
+    let socket = socket_path(cfg, agent);
+    let output = Command::new(&cfg.ctl_path)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("respawn")
+        .output()
+        .map_err(|error| format!("spawn {}: {error}", cfg.ctl_path))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "respawn failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 /// Консоль сервера: `horizon-server --dir <server_dir> cmd <...>`.
 pub fn console_command(cfg: &HorizonConfig, line: &str) -> Result<String, String> {
     let mut command = Command::new(&cfg.server_bin);

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use aw_adapter_horizon::{
     HorizonConfig, append_jsonl, console_command, now_ms, probe_agent, read_bed_breaks,
-    write_json_atomic,
+    respawn_agent, write_json_atomic,
 };
 use aw_domain::{BedPositions, Phase, PhaseSchedule, Team};
 use aw_dto::BedPositionsDto;
@@ -123,6 +123,14 @@ fn load_config() -> Config {
     }
 }
 
+fn is_dead(status: &str, health: Option<f64>) -> bool {
+    if health.is_some_and(|value| value <= 0.0) {
+        return true;
+    }
+    let lower = status.to_ascii_lowercase();
+    lower == "death" || lower == "dead" || lower.contains("death_screen") || lower.contains("dead")
+}
+
 fn main() {
     let cfg = load_config();
     eprintln!(
@@ -142,6 +150,7 @@ fn main() {
     );
 
     let mut last_ok: HashMap<String, u64> = HashMap::new();
+    let mut last_respawn: HashMap<String, u64> = HashMap::new();
     let mut tracker = TransitionTracker::new();
     let mut last_phase: Option<String> = None;
     let mut tick_count: u64 = 0;
@@ -175,6 +184,20 @@ fn main() {
             let result = probe_agent(&cfg.horizon, &spec.name);
             if result.ok {
                 last_ok.insert(spec.name.clone(), now);
+                if is_dead(&result.status, result.health) {
+                    let cooldown = 5_000u64;
+                    if now.saturating_sub(last_respawn.get(&spec.name).copied().unwrap_or(0))
+                        >= cooldown
+                    {
+                        last_respawn.insert(spec.name.clone(), now);
+                        match respawn_agent(&cfg.horizon, &spec.name) {
+                            Ok(_) => eprintln!("[aw-referee] respawn sent: {}", spec.name),
+                            Err(error) => {
+                                eprintln!("[aw-referee] respawn failed {}: {error}", spec.name)
+                            }
+                        }
+                    }
+                }
             }
             probes.push(AgentProbe {
                 name: spec.name.clone(),

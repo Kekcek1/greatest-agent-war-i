@@ -56,6 +56,16 @@
 - На сервере 15 GiB RAM (в разговоре приписывали 16) — по факту; без остановки ARK свободно было 1.2 GiB, не хватило бы 8 клиентам.
 - GPU RTX 2060 6 ГБ (не 7).
 
+## Деплой agentwar-core (native .hmod, сборка Tolyan)
+
+- Установлен `horizon-launcher` 0.2.124 (AppImage, `~/aw/squashfs-root/AppRun`), установлена версия `nightly-2026-12-24-ee172b7`, ресурсы подготовлены из PrismLauncher (`prepare --minecraft`), прокси Sparky `127.0.0.1:10707`.
+- Сборка серверного экспорта: `horizon-launcher native-build ~/aw/mods/agentwar-core --server-output ~/aw/engine --version nightly-2026-12-24-ee172b7 --trust-native-code` → `~/aw/engine/horizon-engine` + `horizon-native-mods/` + `native-mods.json` (mod `agentwar_core` 0.1.0).
+- Правки для сборки из исходника `mods/agentwar-core`: в `horizon-mod.toml` добавлено `capabilities = ["registries"]` (обязательное поле); в `src/lib.rs` — `block_id(&old_state)` / `block_id(&new_state)` (было `block_id(String)`).
+- Сервер переключён: `config set engine.path=/home/hosaka/aw/engine/horizon-engine` + restart; `AGENTWAR_EVENTS_FILE=/home/hosaka/aw/state/events.jsonl`.
+- Проверено: мод загружен, `~/aw/state/events.jsonl` пишется: `join`, `chat`, `death`, `respawn` (напр. `{"ts":...,"type":"join","actor":"Agent04"}`); события игрока с `data.cause`.
+- Наблюдение: после рестарта сервера часть агентов зашла в позициях ниже земли и умерла (death в том же тике); `horizon-ctl respawn` вернул их в игру, `respawn`-события в логе есть. На проде перед/после рестарта — проверять позиции/делать `respawn`; для permadeath/правил выбывания это уже не актуально (без перманентной смерти).
+- Сервер: 8 игроков, TPS 20.0, MSPT 4.5 мс (P95 6.9 мс) после прогрева; RAM engine 0.54 ГБ.
+
 ## Что дальше
 
 - Deploy `.hmod agentwar-core` + режиссёра (Ai Hub) на `~/aw` и проверить счёт статистики/ивентов.

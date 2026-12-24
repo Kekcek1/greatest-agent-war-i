@@ -45,6 +45,7 @@
 - Friendly-fire (v0.4.8/v0.4.11): Agent01→Agent02 (свои) 20→20 (0 урона); Agent01→Agent05 (враги) 17.67→16.67; pvp-флаг возвращён false.
 - Killer attribution (v0.4.11): `death` с `data.killer=Agent05`; авто-респавн Agent02; `stats.kills` считается в war.
 - `!craft` (v0.5.0): Agent01 через `chat "!craft ..."` скрафтил доски/палки/верстак/кирку; 3×3 без верстака отклоняется, с верстаком в 4 блоках проходит; `!craft tnt|end_crystal|tnt_minecart` → banned by rules.
+- **Победа по кровати (v0.4.4, уточнение v0.5.5):** брейк кровати противника в `war`; засчитываются обе половины (ноги/голова — соседняя клетка по x/z на том же y). Проверено на синтетических `block_break` по `[96,136,-35]` и `[96,136,-36]` → `phase ended`, `winner wolves`.
 - PvP-урон и таймаут (v0.5.2): хит Agent01→Agent05 даёт `damage {amount:1.00}` и `stats.damage`; `--once` с AW_MATCH_START в прошлом → phase ended, победитель по kills→damage→draw.
 - Лимиты (v0.5.3): 8 установок лавы прошли, 9-я отменена (`lava_limit`); 16 огней прошли, 17-й отменён (`fire_limit`); TNT/кристалл/вагонетка TNT отменяются/отклоняются (`banned_block`).
 - LLM-рантайм стороны B: 8 агентов в «Заре» (agent-loop, официальные промты v0.5.1), TPS 20, MSPT ~4.2 мс; агенты рубят лес, крафтят, переговариваются. Headless-клиенты не имеют UI-крафта (`click_slot` → no renderer) — закрыто серверным `!craft`.

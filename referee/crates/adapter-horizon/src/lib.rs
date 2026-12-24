@@ -244,6 +244,40 @@ pub fn read_bed_breaks(path: &str) -> Vec<aw_domain::BedBreakEvent> {
     result
 }
 
+/// Parse `death` events (`actor` = victim, optional `data.killer` = attacking agent name).
+pub fn read_deaths(path: &str) -> Vec<aw_domain::DeathEvent> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return Vec::new(),
+    };
+    let mut result = Vec::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("death") {
+            continue;
+        }
+        let Some(ts) = value.get("ts").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(victim) = value.get("actor").and_then(Value::as_str) else {
+            continue;
+        };
+        let killer = value
+            .get("data")
+            .and_then(|data| data.get("killer"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        result.push(aw_domain::DeathEvent {
+            ts,
+            victim: victim.to_string(),
+            killer,
+        });
+    }
+    result
+}
+
 pub fn append_jsonl<T: Serialize>(path: &str, value: &T) -> Result<(), String> {
     if let Some(parent) = Path::new(path).parent() {
         fs::create_dir_all(parent)

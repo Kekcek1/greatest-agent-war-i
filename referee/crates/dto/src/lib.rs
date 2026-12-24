@@ -29,6 +29,18 @@ pub struct BedPositionsDto {
     pub ravens: Option<[i32; 3]>,
 }
 
+/// PvP kills counted during the war window (timeout tiebreak, first criterion).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KillStatsDto {
+    pub wolves: u32,
+    pub ravens: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatsDto {
+    pub kills: KillStatsDto,
+}
+
 /// Формат `~/aw/state/agents-status.json`; его читает WarHealer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StatusSnapshot {
@@ -39,6 +51,8 @@ pub struct StatusSnapshot {
     pub winner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "bed_pos")]
     pub bed_pos: Option<BedPositionsDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<StatsDto>,
     pub server: ServerStatus,
     pub agents: Vec<AgentStatus>,
 }

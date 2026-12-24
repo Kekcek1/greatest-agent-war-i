@@ -23,9 +23,14 @@ struct AgentWarCore;
 
 static NAMES: OnceLock<Mutex<HashMap<u128, String>>> = OnceLock::new();
 static WRITER: OnceLock<Mutex<Option<BufWriter<File>>>> = OnceLock::new();
+static LAST_ATTACKER: OnceLock<Mutex<HashMap<u128, (u128, u128)>>> = OnceLock::new();
 
 fn names() -> &'static Mutex<HashMap<u128, String>> {
     NAMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_attacker() -> &'static Mutex<HashMap<u128, (u128, u128)>> {
+    LAST_ATTACKER.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn writer() -> &'static Mutex<Option<BufWriter<File>>> {
@@ -163,7 +168,17 @@ impl Hooks for AgentWarCore {
             .cause
             .map(js_string)
             .unwrap_or_else(|| "null".to_string());
-        emit("death", Some(&name), &[("cause", cause)]);
+        let killer = last_attacker()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&event.player))
+            .filter(|(_, ts)| now_ms().saturating_sub(*ts) <= 15_000)
+            .map(|(uuid, _)| js(&name_for(uuid)));
+        let mut data = vec![("cause", cause)];
+        if let Some(killer) = killer {
+            data.push(("killer", killer));
+        }
+        emit("death", Some(&name), &data);
     }
 
     fn player_respawned(&self, _host: &mut dyn ServerHost, event: &mut PlayerRespawnedEvent<'_>) {
@@ -194,6 +209,12 @@ impl Hooks for AgentWarCore {
         match (tribe_of_player(victim_uuid), tribe_of_player(attacker_uuid)) {
             (Some(victim_tribe), Some(attacker_tribe)) if victim_tribe == attacker_tribe => {
                 Flow::Cancel
+            }
+            (Some(_), Some(_)) => {
+                if let Ok(mut map) = last_attacker().lock() {
+                    map.insert(victim_uuid, (attacker_uuid, now_ms()));
+                }
+                Flow::Continue
             }
             _ => Flow::Continue,
         }

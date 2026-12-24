@@ -107,6 +107,14 @@ pub struct BedBreakEvent {
     pub pos: [i32; 3],
 }
 
+/// Player death from the mod log; `killer` is set only for PvP hits (enemy agent name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeathEvent {
+    pub ts: u64,
+    pub victim: String,
+    pub killer: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

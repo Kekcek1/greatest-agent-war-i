@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use aw_adapter_horizon::{
     HorizonConfig, append_jsonl, console_command, now_ms, probe_agent, read_bed_breaks,
-    respawn_agent, write_json_atomic,
+    read_deaths, respawn_agent, write_json_atomic,
 };
 use aw_domain::{BedPositions, Phase, PhaseSchedule, Team};
-use aw_dto::BedPositionsDto;
+use aw_dto::{BedPositionsDto, KillStatsDto, StatsDto};
 use aw_usecase::{
     AgentProbe, AgentSpec, TransitionTracker, bed_winner, build_snapshot, parse_agents, phase_for,
+    pvp_kills, timeout_winner,
 };
 
 #[derive(Debug, Clone)]
@@ -133,6 +134,18 @@ fn is_dead(status: &str, health: Option<f64>) -> bool {
     lower == "death" || lower == "dead" || lower.contains("death_screen") || lower.contains("dead")
 }
 
+/// War phase window in unix ms; for a fixed phase (no schedule) bounds are open.
+fn war_window(schedule: Option<&PhaseSchedule>) -> (Option<u64>, Option<u64>) {
+    match schedule {
+        Some(schedule) => {
+            let start = schedule.match_start_ms.saturating_add(schedule.peace_ms);
+            let end = start.saturating_add(schedule.war_ms);
+            (Some(start), Some(end))
+        }
+        None => (None, None),
+    }
+}
+
 fn main() {
     let cfg = load_config();
     eprintln!(
@@ -157,10 +170,18 @@ fn main() {
     let mut last_phase: Option<String> = None;
     let mut tick_count: u64 = 0;
     let mut winner: Option<Team> = None;
+    let mut draw_announced = false;
 
     loop {
         let now = now_ms();
         let base_phase = phase_for(cfg.schedule.as_ref(), cfg.fixed_phase, now).phase;
+        let (war_start, war_end) = war_window(cfg.schedule.as_ref());
+        let deaths = if base_phase == Phase::Peace {
+            Vec::new()
+        } else {
+            read_deaths(&cfg.game_events_file)
+        };
+        let kills = pvp_kills(&deaths, war_start, war_end);
 
         if winner.is_none() && base_phase == Phase::War {
             let breaks = read_bed_breaks(&cfg.game_events_file);
@@ -172,6 +193,29 @@ fn main() {
                 );
                 if let Err(error) = console_command(&cfg.horizon, &line) {
                     eprintln!("[aw-referee] winner announce failed: {error}");
+                }
+            }
+        }
+        if winner.is_none() && base_phase == Phase::Ended && !draw_announced {
+            if let Some(team) = timeout_winner(kills) {
+                winner = Some(team);
+                let line = format!(
+                    "say [AgentWar] WINNER: {} (timeout: pvp kills wolves {} - ravens {})",
+                    team.as_str(),
+                    kills.wolves,
+                    kills.ravens
+                );
+                if let Err(error) = console_command(&cfg.horizon, &line) {
+                    eprintln!("[aw-referee] timeout winner announce failed: {error}");
+                }
+            } else {
+                draw_announced = true;
+                let line = format!(
+                    "say [AgentWar] TIMEOUT: draw (pvp kills wolves {} - ravens {})",
+                    kills.wolves, kills.ravens
+                );
+                if let Err(error) = console_command(&cfg.horizon, &line) {
+                    eprintln!("[aw-referee] timeout draw announce failed: {error}");
                 }
             }
         }
@@ -226,6 +270,14 @@ fn main() {
             ravens: cfg.beds.ravens,
         });
         snapshot.winner = winner.map(|team| team.as_str().to_string());
+        if base_phase != Phase::Peace {
+            snapshot.stats = Some(StatsDto {
+                kills: KillStatsDto {
+                    wolves: kills.wolves,
+                    ravens: kills.ravens,
+                },
+            });
+        }
         if let Err(error) = write_json_atomic(&cfg.status_file, &snapshot) {
             eprintln!("[aw-referee] status write failed: {error}");
         }

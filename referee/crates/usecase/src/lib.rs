@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use aw_domain::{
-    BedBreakEvent, BedPositions, Phase, PhaseSchedule, PhaseView, Team, fixed_phase_view,
-    team_for_agent,
+    BedBreakEvent, BedPositions, DeathEvent, Phase, PhaseSchedule, PhaseView, Team,
+    fixed_phase_view, team_for_agent,
 };
 use aw_dto::{AgentStatus, RefereeEvent, ServerStatus, StatusSnapshot};
 
@@ -80,12 +80,58 @@ pub fn build_snapshot(
         phase: phase.to_string(),
         winner: None,
         bed_pos: None,
+        stats: None,
         server: ServerStatus {
             ok: server_ok,
             error: server_error,
         },
         agents,
     }
+}
+
+/// Enemy PvP kills inside the war window `[war_start_ms, war_end_ms)` (open bounds = all events).
+pub fn pvp_kills(
+    deaths: &[DeathEvent],
+    war_start_ms: Option<u64>,
+    war_end_ms: Option<u64>,
+) -> KillStats {
+    let mut kills = KillStats::default();
+    for death in deaths {
+        if war_start_ms.is_some_and(|start| death.ts < start)
+            || war_end_ms.is_some_and(|end| death.ts >= end)
+        {
+            continue;
+        }
+        let Some(killer_team) = death.killer.as_deref().and_then(team_for_agent) else {
+            continue;
+        };
+        let Some(victim_team) = team_for_agent(&death.victim) else {
+            continue;
+        };
+        if killer_team == victim_team {
+            continue;
+        }
+        match killer_team {
+            Team::Wolves => kills.wolves = kills.wolves.saturating_add(1),
+            Team::Ravens => kills.ravens = kills.ravens.saturating_add(1),
+        }
+    }
+    kills
+}
+
+/// Timeout winner by PvP kills; equal kills fall through to the next tiebreak (not yet tracked).
+pub fn timeout_winner(kills: KillStats) -> Option<Team> {
+    match kills.wolves.cmp(&kills.ravens) {
+        std::cmp::Ordering::Greater => Some(Team::Wolves),
+        std::cmp::Ordering::Less => Some(Team::Ravens),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KillStats {
+    pub wolves: u32,
+    pub ravens: u32,
 }
 
 /// Победа в «Войне»: ломание кровати противника (`block_break` в её координатах).
@@ -321,5 +367,58 @@ mod tests {
         let custom = parse_agents("Agent01, Agent02");
         assert_eq!(custom.len(), 2);
         assert_eq!(parse_agents("").len(), 8);
+    }
+
+    fn death(ts: u64, victim: &str, killer: Option<&str>) -> DeathEvent {
+        DeathEvent {
+            ts,
+            victim: victim.to_string(),
+            killer: killer.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn pvp_kills_count_enemy_agents_only_in_war_window() {
+        let deaths = [
+            death(1_500, "Agent05", Some("Agent02")), // wolves kill before war starts: ignored
+            death(2_100, "Agent05", Some("Agent02")), // wolves kill in war: counted
+            death(2_200, "Agent01", Some("Agent05")), // ravens kill in war: counted
+            death(2_300, "Agent03", Some("Agent03")), // friendly: ignored
+            death(2_400, "Agent04", None),            // mob/env death: ignored
+            death(2_500, "Agent06", Some("Zombie")),  // non-agent killer: ignored
+            death(3_100, "Agent07", Some("Agent04")), // after war end: ignored
+        ];
+        let kills = pvp_kills(&deaths, Some(2_000), Some(3_000));
+        assert_eq!(
+            kills,
+            KillStats {
+                wolves: 1,
+                ravens: 1
+            }
+        );
+        assert_eq!(timeout_winner(kills), None, "equal kills are not a win");
+    }
+
+    #[test]
+    fn timeout_winner_picks_more_kills_and_open_bounds() {
+        let deaths = [
+            death(10, "Agent05", Some("Agent01")),
+            death(20, "Agent06", Some("Agent03")),
+            death(30, "Agent02", Some("Agent06")),
+        ];
+        let kills = pvp_kills(&deaths, None, None);
+        assert_eq!(
+            kills,
+            KillStats {
+                wolves: 2,
+                ravens: 1
+            }
+        );
+        assert_eq!(timeout_winner(kills), Some(Team::Wolves));
+        let reverse = KillStats {
+            wolves: 0,
+            ravens: 1,
+        };
+        assert_eq!(timeout_winner(reverse), Some(Team::Ravens));
     }
 }

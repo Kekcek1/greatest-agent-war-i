@@ -180,6 +180,8 @@ pub struct KillStats {
 }
 
 /// Победа в «Войне»: ломание кровати противника (`block_break` в её координатах).
+/// Кровать занимает две соседние клетки по x/z на том же y; `bed_pos` может быть любой
+/// половиной, вторая принимается как соседняя на один шаг по x или z.
 /// Взрыв/лаву без игрока-инициатора решает владелец/режиссёр вручную.
 pub fn bed_winner(
     events: &[BedBreakEvent],
@@ -190,6 +192,12 @@ pub fn bed_winner(
         return None;
     }
     let is_bed = |block: &str| block == "minecraft:bed" || block.ends_with("_bed");
+    let on_bed = |pos: [i32; 3], bed: [i32; 3]| {
+        pos == bed
+            || (pos[1] == bed[1]
+                && ((pos[0].abs_diff(bed[0]) == 1 && pos[2] == bed[2])
+                    || (pos[2].abs_diff(bed[2]) == 1 && pos[0] == bed[0])))
+    };
     for event in events {
         if !is_bed(&event.block) {
             continue;
@@ -198,8 +206,12 @@ pub fn bed_winner(
             continue;
         };
         match actor_team {
-            Team::Wolves if beds.ravens == Some(event.pos) => return Some(Team::Wolves),
-            Team::Ravens if beds.wolves == Some(event.pos) => return Some(Team::Ravens),
+            Team::Wolves if beds.ravens.is_some_and(|bed| on_bed(event.pos, bed)) => {
+                return Some(Team::Wolves);
+            }
+            Team::Ravens if beds.wolves.is_some_and(|bed| on_bed(event.pos, bed)) => {
+                return Some(Team::Ravens);
+            }
             _ => {}
         }
     }
@@ -404,6 +416,125 @@ mod tests {
             pos: [-10, 64, -10],
         };
         assert_eq!(bed_winner(&[wrong_block], &beds, true), None);
+
+        let head_x = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [-9, 64, -10], // соседняя половина по x+1
+        };
+        let head_z = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [-10, 64, -11], // соседняя половина по z-1
+        };
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&head_x), &beds, true),
+            Some(Team::Wolves)
+        );
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&head_z), &beds, true),
+            Some(Team::Wolves)
+        );
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&head_x), &beds, false),
+            None
+        );
+
+        for pos in [
+            [-9, 64, -11],  // диагональ x+1,z+1
+            [-10, 65, -10], // вертикальный сосед y+1
+            [-10, 64, -12], // далеко по z при том же x
+            [-12, 64, -10], // далеко по x при том же z
+        ] {
+            let miss = BedBreakEvent {
+                actor: "Agent02".to_string(),
+                block: "minecraft:red_bed".to_string(),
+                pos,
+            };
+            assert_eq!(
+                bed_winner(std::slice::from_ref(&miss), &beds, true),
+                None,
+                "pos {pos:?} must not win"
+            );
+        }
+
+        let own_bed_head = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [11, 64, 10],
+        };
+        assert_eq!(bed_winner(&[own_bed_head], &beds, true), None);
+        let non_agent = BedBreakEvent {
+            actor: "Zombie".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [-9, 64, -10],
+        };
+        assert_eq!(bed_winner(&[non_agent], &beds, true), None);
+        let stone_head = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:stone".to_string(),
+            pos: [-9, 64, -10],
+        };
+        assert_eq!(bed_winner(&[stone_head], &beds, true), None);
+    }
+
+    #[test]
+    fn bed_winner_accepts_either_half_for_both_teams() {
+        let beds = BedPositions {
+            wolves: Some([84, 132, -36]),
+            ravens: Some([96, 136, -36]),
+        };
+        let break_wolves_foot = BedBreakEvent {
+            actor: "Agent05".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [84, 132, -36],
+        };
+        let break_wolves_head = BedBreakEvent {
+            actor: "Agent06".to_string(),
+            block: "minecraft:white_bed".to_string(),
+            pos: [84, 132, -35],
+        };
+        let break_ravens_head = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [96, 136, -35],
+        };
+        let break_ravens_side = BedBreakEvent {
+            actor: "Agent03".to_string(),
+            block: "minecraft:bed".to_string(),
+            pos: [97, 136, -36],
+        };
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&break_wolves_foot), &beds, true),
+            Some(Team::Ravens)
+        );
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&break_wolves_head), &beds, true),
+            Some(Team::Ravens)
+        );
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&break_ravens_head), &beds, true),
+            Some(Team::Wolves)
+        );
+        assert_eq!(
+            bed_winner(std::slice::from_ref(&break_ravens_side), &beds, true),
+            Some(Team::Wolves)
+        );
+        // Своя кровать (в том числе вторая половина) не даёт победы.
+        let wolves_break_own_head = BedBreakEvent {
+            actor: "Agent02".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [84, 132, -35],
+        };
+        assert_eq!(bed_winner(&[wolves_break_own_head], &beds, true), None);
+        let raven_breaks_own_head = BedBreakEvent {
+            actor: "Agent07".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [96, 136, -35],
+        };
+        assert_eq!(bed_winner(&[raven_breaks_own_head], &beds, true), None);
+        // Вне войны не срабатывает даже точное попадание.
+        assert_eq!(bed_winner(&[break_wolves_foot], &beds, false), None);
     }
 
     #[test]

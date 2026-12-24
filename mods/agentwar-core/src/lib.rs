@@ -13,8 +13,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    self, BlockChangeCause, BlockChangedByEvent, Flow, Hooks, LevelHost, PlayerDiedEvent,
-    PlayerLeavingEvent, PlayerLoggedInEvent, PlayerRespawnedEvent, ServerChatEvent, ServerHost,
+    self, BlockChangeCause, BlockChangedByEvent, Flow, HitHost, Holder, Hooks, LevelHost,
+    LevelRandomHost, LivingIncomingDamageEvent, PlayerDiedEvent, PlayerLeavingEvent,
+    PlayerLoggedInEvent, PlayerRespawnedEvent, ServerChatEvent, ServerHost,
 };
 
 #[derive(Default)]
@@ -82,7 +83,10 @@ fn write_event(line: &str) {
 }
 
 fn emit(kind: &str, actor: Option<&str>, data: &[(&str, String)]) {
-    let mut parts: Vec<String> = vec![format!("\"ts\":{}", now_ms()), format!("\"type\":{}", js(kind))];
+    let mut parts: Vec<String> = vec![
+        format!("\"ts\":{}", now_ms()),
+        format!("\"type\":{}", js(kind)),
+    ];
     if let Some(name) = actor {
         parts.push(format!("\"actor\":{}", js(name)));
     }
@@ -110,13 +114,35 @@ fn block_id(state: &str) -> &str {
 }
 
 fn is_air(id: &str) -> bool {
-    matches!(id, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+    matches!(
+        id,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
+fn tribe_of_agent(name: &str) -> Option<u8> {
+    match name {
+        "Agent01" | "Agent02" | "Agent03" | "Agent04" => Some(0),
+        "Agent05" | "Agent06" | "Agent07" | "Agent08" => Some(1),
+        _ => None,
+    }
+}
+
+fn tribe_of_player(uuid: u128) -> Option<u8> {
+    names()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&uuid).and_then(|name| tribe_of_agent(name)))
 }
 
 #[mod_api::horizon_mod]
 impl Hooks for AgentWarCore {
     fn server_chat(&self, _host: &mut dyn ServerHost, event: &mut ServerChatEvent<'_>) -> Flow {
-        emit("chat", Some(event.username), &[("text", js(event.raw_text))]);
+        emit(
+            "chat",
+            Some(event.username),
+            &[("text", js(event.raw_text))],
+        );
         Flow::Continue
     }
 
@@ -133,13 +159,44 @@ impl Hooks for AgentWarCore {
 
     fn player_died(&self, _host: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {
         let name = name_for(event.player);
-        let cause = event.cause.map(js_string).unwrap_or_else(|| "null".to_string());
+        let cause = event
+            .cause
+            .map(js_string)
+            .unwrap_or_else(|| "null".to_string());
         emit("death", Some(&name), &[("cause", cause)]);
     }
 
     fn player_respawned(&self, _host: &mut dyn ServerHost, event: &mut PlayerRespawnedEvent<'_>) {
         let name = name_for(event.player);
         emit("respawn", Some(&name), &[]);
+    }
+
+    /// Friendly fire: урон между агентами одного племени отменяется (native-сервер).
+    fn living_incoming_damage(
+        &self,
+        level: &mut dyn LevelRandomHost,
+        event: &mut LivingIncomingDamageEvent<'_>,
+    ) -> Flow {
+        if event.kind != "minecraft:player" {
+            return Flow::Continue;
+        }
+        let Some(hit) = level.hit() else {
+            return Flow::Continue;
+        };
+        let (Some(victim), Some(attacker)) = (hit.victim(), hit.causing()) else {
+            return Flow::Continue;
+        };
+        let (Holder::Player(victim_uuid), Holder::Player(attacker_uuid)) =
+            (victim.holder(), attacker.holder())
+        else {
+            return Flow::Continue;
+        };
+        match (tribe_of_player(victim_uuid), tribe_of_player(attacker_uuid)) {
+            (Some(victim_tribe), Some(attacker_tribe)) if victim_tribe == attacker_tribe => {
+                Flow::Cancel
+            }
+            _ => Flow::Continue,
+        }
     }
 
     fn block_changed_by(&self, level: &dyn LevelHost, event: &mut BlockChangedByEvent<'_>) {

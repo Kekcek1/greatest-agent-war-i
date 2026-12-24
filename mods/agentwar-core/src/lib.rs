@@ -3,8 +3,9 @@
 //! MVP: logs player-relevant events to `AGENTWAR_EVENTS_FILE` (default `agentwar-events.jsonl`):
 //! `join`, `leave`, `chat`, `death`, `respawn`, `block_break`, `block_place`.
 //! Every line is one JSON object: `{"ts": <unix ms>, "type": "...", "actor": "...", "data": {...}}`.
-//! The external referee reads this file; the in-game rules (phases, friendly fire, limits)
-//! are enforced by the referee + server console in a later iteration.
+//! The external referee reads this file; the referee keeps phase/PvP control, while
+//! the section 3.2 rule limits (lava/fire caps, banned TNT and End crystals) are enforced
+//! for agent players in this mod.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -13,16 +14,51 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    self, BlockChangeCause, BlockChangedByEvent, Capability, ENTITY_ITEMS, Flow, Holder, Hooks,
-    Host, HostTransaction, Identifier, ItemResource, ItemStack, LevelHost, LevelRandomHost,
-    LevelRef, LivingIncomingDamageEvent, PlayerDiedEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
-    PlayerRespawnedEvent, Recipe, RecipeInput, RecipeMatch, ResourceHandler, ServerChatEvent,
-    ServerHost, Text,
+    self, BlockChangeCause, BlockChangedByEvent, BlockIgniteEvent, Capability, ENTITY_ITEMS,
+    EntityPlaceEvent, Flow, Holder, Hooks, Host, HostSide, HostTransaction, Identifier,
+    InteractionResult, ItemResource, ItemStack, LevelHost, LevelRandomHost, LevelRef,
+    LivingIncomingDamageEvent, PlayerDiedEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
+    PlayerRespawnedEvent, Recipe, RecipeInput, RecipeMatch, ResourceHandler, RightClickItemEvent,
+    ServerChatEvent, ServerHost, Text, TntPrimedEvent, UseItemOnBlockEvent, UsePhase,
 };
 
 const MAX_CRAFTS: u32 = 64;
 const MAIN_INVENTORY_SLOTS: usize = 36;
 const WORKBENCH_RADIUS: f64 = 4.0;
+const RULE_WINDOW_MS: u128 = 600_000;
+const LAVA_LIMIT: usize = 8;
+const FIRE_LIMIT: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RuleAction {
+    Lava,
+    Fire,
+}
+
+impl RuleAction {
+    fn block(self) -> &'static str {
+        match self {
+            RuleAction::Lava => "minecraft:lava",
+            RuleAction::Fire => "minecraft:fire",
+        }
+    }
+
+    fn rule(self) -> &'static str {
+        match self {
+            RuleAction::Lava => "lava_limit",
+            RuleAction::Fire => "fire_limit",
+        }
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            RuleAction::Lava => LAVA_LIMIT,
+            RuleAction::Fire => FIRE_LIMIT,
+        }
+    }
+}
+
+type RuleTimes = HashMap<(u128, RuleAction), Vec<u128>>;
 
 #[derive(Default)]
 struct AgentWarCore;
@@ -30,6 +66,7 @@ struct AgentWarCore;
 static NAMES: OnceLock<Mutex<HashMap<u128, String>>> = OnceLock::new();
 static WRITER: OnceLock<Mutex<Option<BufWriter<File>>>> = OnceLock::new();
 static LAST_ATTACKER: OnceLock<Mutex<HashMap<u128, (u128, u128)>>> = OnceLock::new();
+static RULE_TIMES: OnceLock<Mutex<RuleTimes>> = OnceLock::new();
 
 fn names() -> &'static Mutex<HashMap<u128, String>> {
     NAMES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -41,6 +78,10 @@ fn last_attacker() -> &'static Mutex<HashMap<u128, (u128, u128)>> {
 
 fn writer() -> &'static Mutex<Option<BufWriter<File>>> {
     WRITER.get_or_init(|| Mutex::new(None))
+}
+
+fn rule_times() -> &'static Mutex<RuleTimes> {
+    RULE_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn events_path() -> String {
@@ -149,6 +190,90 @@ fn tribe_of_player(uuid: u128) -> Option<u8> {
 fn is_agent_name(name: &str) -> bool {
     name.strip_prefix("Agent")
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn agent_name_for(uuid: u128) -> Option<String> {
+    let name = names()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&uuid).cloned())?;
+    is_agent_name(&name).then_some(name)
+}
+
+fn agent_name_via_host(host: &dyn Host, uuid: u128) -> Option<String> {
+    if let Some(name) = agent_name_for(uuid) {
+        return Some(name);
+    }
+    let name = host.player(uuid)?.name(host)?;
+    is_agent_name(&name).then_some(name)
+}
+
+fn stack_is(host: &dyn Host, stack: &ItemStack, item_id: &str) -> bool {
+    let Ok(id) = Identifier::parse(item_id) else {
+        return false;
+    };
+    host.item_key(&id).is_some_and(|key| stack.item() == key)
+}
+
+fn limited_action(block: &str) -> Option<RuleAction> {
+    match block {
+        "minecraft:lava" => Some(RuleAction::Lava),
+        "minecraft:fire" => Some(RuleAction::Fire),
+        _ => None,
+    }
+}
+
+const BANNED_ITEMS: [&str; 3] = [
+    "minecraft:tnt",
+    "minecraft:end_crystal",
+    "minecraft:tnt_minecart",
+];
+
+fn banned_craft_item(item_id: &str) -> bool {
+    BANNED_ITEMS.contains(&item_id)
+}
+
+fn prune_window(times: &mut Vec<u128>, now: u128) {
+    times.retain(|ts| now.saturating_sub(*ts) < RULE_WINDOW_MS);
+}
+
+fn action_count(uuid: u128, action: RuleAction, now: u128) -> usize {
+    let mut guard = rule_times().lock().unwrap_or_else(|e| e.into_inner());
+    let times = guard.entry((uuid, action)).or_default();
+    prune_window(times, now);
+    times.len()
+}
+
+fn record_action(uuid: u128, action: RuleAction, now: u128) {
+    let mut guard = rule_times().lock().unwrap_or_else(|e| e.into_inner());
+    let times = guard.entry((uuid, action)).or_default();
+    prune_window(times, now);
+    times.push(now);
+}
+
+fn over_limit(uuid: u128, action: RuleAction, now: u128) -> bool {
+    action_count(uuid, action, now) >= action.limit()
+}
+
+fn emit_limit_violation(actor: &str, action: RuleAction) {
+    emit(
+        "rule_violation",
+        Some(actor),
+        &[
+            ("rule", js(action.rule())),
+            ("limit", action.limit().to_string()),
+            ("window_ms", RULE_WINDOW_MS.to_string()),
+            ("block", js(action.block())),
+        ],
+    );
+}
+
+fn emit_banned_block(actor: &str, block: &str) {
+    emit(
+        "rule_violation",
+        Some(actor),
+        &[("rule", js("banned_block")), ("block", js(block))],
+    );
 }
 
 fn display_item_id(id: &Identifier) -> String {
@@ -430,6 +555,11 @@ fn handle_craft_command(
     let Ok(item_id) = Identifier::parse(&item_id_text) else {
         return format!("{PREFIX} unknown item: {item_arg}");
     };
+    let output_id = item_id.to_string();
+    if banned_craft_item(&output_id) {
+        emit_banned_block(username, &output_id);
+        return format!("{PREFIX} banned by rules: {output_id}");
+    }
     let display = display_item_id(&item_id);
     let Some(player) = host.player(uuid) else {
         return format!("{PREFIX} player not found");
@@ -671,6 +801,152 @@ impl Hooks for AgentWarCore {
         }
     }
 
+    fn entity_place(&self, host: &mut dyn ServerHost, event: &mut EntityPlaceEvent) -> Flow {
+        let Some(placer) = event.placer else {
+            return Flow::Continue;
+        };
+        let Some(uuid) = placer.uuid(host) else {
+            return Flow::Continue;
+        };
+        let (actor, state_id) = {
+            let host_ref: &dyn Host = &*host;
+            let Some(actor) = agent_name_via_host(host_ref, uuid) else {
+                return Flow::Continue;
+            };
+            (actor, event.state.block().id(host_ref))
+        };
+        match state_id.as_str() {
+            "minecraft:tnt" | "minecraft:end_crystal" | "minecraft:tnt_minecart" => {
+                emit_banned_block(&actor, &state_id);
+                Flow::Cancel
+            }
+            _ => {
+                let Some(action) = limited_action(&state_id) else {
+                    return Flow::Continue;
+                };
+                if over_limit(uuid, action, now_ms()) {
+                    emit_limit_violation(&actor, action);
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+    }
+
+    fn tnt_primed(&self, host: &mut dyn ServerHost, event: &mut TntPrimedEvent) -> Flow {
+        let Some(uuid) = event.player else {
+            return Flow::Continue;
+        };
+        let actor = {
+            let host_ref: &dyn Host = &*host;
+            agent_name_via_host(host_ref, uuid)
+        };
+        let Some(actor) = actor else {
+            return Flow::Continue;
+        };
+        emit_banned_block(&actor, "minecraft:tnt");
+        Flow::Cancel
+    }
+
+    fn block_ignite(&self, _level: &dyn LevelHost, event: &mut BlockIgniteEvent<'_>) -> Flow {
+        let Some(uuid) = event.player else {
+            return Flow::Continue;
+        };
+        let actor = name_for(uuid);
+        if !is_agent_name(&actor) {
+            return Flow::Continue;
+        }
+        if over_limit(uuid, RuleAction::Fire, now_ms()) {
+            emit_limit_violation(&actor, RuleAction::Fire);
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn use_item_on_block(&self, host: HostSide<'_>, event: &mut UseItemOnBlockEvent<'_>) -> Flow {
+        let HostSide::Server(host) = host else {
+            return Flow::Continue;
+        };
+        if event.phase != UsePhase::ItemAfterBlock {
+            return Flow::Continue;
+        }
+        let click = event.click;
+        let Some(stack) = click.stack else {
+            return Flow::Continue;
+        };
+        let uuid = click.player;
+        let (actor, banned_item, is_lava_bucket, is_fire_starter) = {
+            let host_ref: &dyn Host = &*host;
+            let Some(actor) = agent_name_via_host(host_ref, uuid) else {
+                return Flow::Continue;
+            };
+            let banned_item = BANNED_ITEMS
+                .iter()
+                .copied()
+                .find(|id| stack_is(host_ref, stack, id));
+            (
+                actor,
+                banned_item,
+                stack_is(host_ref, stack, "minecraft:lava_bucket"),
+                stack_is(host_ref, stack, "minecraft:flint_and_steel")
+                    || stack_is(host_ref, stack, "minecraft:fire_charge"),
+            )
+        };
+        let now = now_ms();
+        let cancel = if let Some(banned) = banned_item {
+            emit_banned_block(&actor, banned);
+            true
+        } else if is_lava_bucket && over_limit(uuid, RuleAction::Lava, now) {
+            emit_limit_violation(&actor, RuleAction::Lava);
+            true
+        } else if is_fire_starter && over_limit(uuid, RuleAction::Fire, now) {
+            emit_limit_violation(&actor, RuleAction::Fire);
+            true
+        } else {
+            false
+        };
+        if cancel {
+            *event.cancellation_result = InteractionResult::Fail;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
+        let HostSide::Server(host) = host else {
+            return Flow::Continue;
+        };
+        let click = event.click;
+        let uuid = click.player;
+        let (actor, banned_item) = {
+            let host_ref: &dyn Host = &*host;
+            let Some(actor) = agent_name_via_host(host_ref, uuid) else {
+                return Flow::Continue;
+            };
+            let banned_item = BANNED_ITEMS
+                .iter()
+                .copied()
+                .find(|id| stack_is(host_ref, click.stack, id));
+            let is_lava_bucket = stack_is(host_ref, click.stack, "minecraft:lava_bucket");
+            if banned_item.is_none() && !is_lava_bucket {
+                return Flow::Continue;
+            }
+            (actor, banned_item)
+        };
+        if let Some(banned) = banned_item {
+            emit_banned_block(&actor, banned);
+            *event.cancellation_result = InteractionResult::Fail;
+            return Flow::Cancel;
+        }
+        if over_limit(uuid, RuleAction::Lava, now_ms()) {
+            emit_limit_violation(&actor, RuleAction::Lava);
+            *event.cancellation_result = InteractionResult::Fail;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn block_changed_by(&self, level: &dyn LevelHost, event: &mut BlockChangedByEvent<'_>) {
         let BlockChangeCause::Player { uuid } = event.cause else {
             return;
@@ -687,6 +963,11 @@ impl Hooks for AgentWarCore {
             return;
         }
         let actor = name_for(*uuid);
+        if is_agent_name(&actor)
+            && let Some(action) = limited_action(new_id)
+        {
+            record_action(*uuid, action, now_ms());
+        }
         let dimension = event.dimension.key().id();
         let (kind, block) = if is_air(new_id) {
             ("block_break", old_id)
@@ -704,4 +985,59 @@ impl Hooks for AgentWarCore {
 
 fn js_string(value: &str) -> String {
     js(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_window_prunes_entries_at_or_past_six_hundred_seconds() {
+        let mut times = vec![1_000, 2_000, 601_000];
+        prune_window(&mut times, 601_000);
+        assert_eq!(times, vec![2_000, 601_000]);
+        times.push(1_200_000);
+        prune_window(&mut times, 1_200_000);
+        assert_eq!(times, vec![601_000, 1_200_000]);
+    }
+
+    #[test]
+    fn lava_limit_allows_eight_then_blocks_and_ages_out() {
+        let uuid = 0x11;
+        let now = 10_000_000u128;
+        for offset in 0..LAVA_LIMIT as u128 {
+            assert!(!over_limit(uuid, RuleAction::Lava, now + offset));
+            record_action(uuid, RuleAction::Lava, now + offset);
+        }
+        assert!(over_limit(uuid, RuleAction::Lava, now + 10));
+        assert!(!over_limit(uuid, RuleAction::Lava, now + RULE_WINDOW_MS));
+    }
+
+    #[test]
+    fn fire_limit_allows_sixteen_then_blocks() {
+        let uuid = 0x12;
+        let now = 20_000_000u128;
+        for offset in 0..FIRE_LIMIT as u128 {
+            assert!(!over_limit(uuid, RuleAction::Fire, now + offset));
+            record_action(uuid, RuleAction::Fire, now + offset);
+        }
+        assert!(over_limit(uuid, RuleAction::Fire, now + 20));
+    }
+
+    #[test]
+    fn banned_craft_outputs_include_tnt_end_crystal_and_tnt_minecart() {
+        assert!(banned_craft_item("minecraft:tnt"));
+        assert!(banned_craft_item("minecraft:end_crystal"));
+        assert!(banned_craft_item("minecraft:tnt_minecart"));
+        assert!(!banned_craft_item("minecraft:minecart"));
+        assert!(!banned_craft_item("minecraft:gunpowder"));
+    }
+
+    #[test]
+    fn limited_blocks_are_lava_and_fire_only() {
+        assert_eq!(limited_action("minecraft:lava"), Some(RuleAction::Lava));
+        assert_eq!(limited_action("minecraft:fire"), Some(RuleAction::Fire));
+        assert_eq!(limited_action("minecraft:tnt"), None);
+        assert_eq!(limited_action("minecraft:water"), None);
+    }
 }

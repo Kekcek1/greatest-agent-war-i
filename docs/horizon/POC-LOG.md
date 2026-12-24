@@ -38,7 +38,19 @@
 - `tp`/`setblock` через консоль работают (агентам не давать); `chat` агента и `say` через консоль доставляются в `messages`.
 - Agent01 возвращён в survival, OP снят.
 
+## Проверено на стенде (v0.4.6–v0.5.3)
+
+- Авто-респавн (v0.4.6): `kill Agent05` → режиссёр сам вызвал respawn, агент снова playing/20 HP.
+- PvP-флаг (v0.4.7): `--once` war → `gamerule pvp true`, peace → false; в постоянном режиме phase peace.
+- Friendly-fire (v0.4.8/v0.4.11): Agent01→Agent02 (свои) 20→20 (0 урона); Agent01→Agent05 (враги) 17.67→16.67; pvp-флаг возвращён false.
+- Killer attribution (v0.4.11): `death` с `data.killer=Agent05`; авто-респавн Agent02; `stats.kills` считается в war.
+- `!craft` (v0.5.0): Agent01 через `chat "!craft ..."` скрафтил доски/палки/верстак/кирку; 3×3 без верстака отклоняется, с верстаком в 4 блоках проходит; `!craft tnt|end_crystal|tnt_minecart` → banned by rules.
+- PvP-урон и таймаут (v0.5.2): хит Agent01→Agent05 даёт `damage {amount:1.00}` и `stats.damage`; `--once` с AW_MATCH_START в прошлом → phase ended, победитель по kills→damage→draw.
+- Лимиты (v0.5.3): 8 установок лавы прошли, 9-я отменена (`lava_limit`); 16 огней прошли, 17-й отменён (`fire_limit`); TNT/кристалл/вагонетка TNT отменяются/отклоняются (`banned_block`).
+- LLM-рантайм стороны B: 8 агентов в «Заре» (agent-loop, официальные промты v0.5.1), TPS 20, MSPT ~4.2 мс; агенты рубят лес, крафтят, переговариваются. Headless-клиенты не имеют UI-крафта (`click_slot` → no renderer) — закрыто серверным `!craft`.
+
 ## Дальше
 
-- Режиссёр `referee/` (Rust): `agents-status.json` для хилого, фазы/объявления, `referee.jsonl`; kill-scoring/лимиты/крепость — следующий слой.
-- Нагрузочный тест с render-камерой + OBS (6 GiB GPU, CPU/RAM/GPU).
+- Проверка крепости/зоны кровати и постоянные базы (координаты ждём от владельцев).
+- Вход владельцев на сервер (ники в whitelist + LAN/VPN; приватно).
+- Монитор выживания и сводка прогресса 8 агентов в «Заре» к возвращению владельцев (~13:00).

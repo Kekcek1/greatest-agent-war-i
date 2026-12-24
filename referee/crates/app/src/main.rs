@@ -28,6 +28,7 @@ struct Config {
     beds: BedPositions,
     once: bool,
     announce: bool,
+    set_pvp: bool,
 }
 
 fn env_or(name: &str, fallback: &str) -> String {
@@ -120,6 +121,7 @@ fn load_config() -> Config {
         beds,
         once: env::args().any(|arg| arg == "--once") || env_bool("AW_ONCE", false),
         announce: env_bool("AW_ANNOUNCE", true),
+        set_pvp: env_bool("AW_SET_PVP", true),
     }
 }
 
@@ -236,6 +238,13 @@ fn main() {
         }
 
         if last_phase.as_deref() != Some(phase) {
+            if cfg.set_pvp {
+                let pvp = if phase == "war" { "true" } else { "false" };
+                let line = format!("gamerule pvp {pvp}");
+                if let Err(error) = console_command(&cfg.horizon, &line) {
+                    eprintln!("[aw-referee] pvp gamerule failed: {error}");
+                }
+            }
             if cfg.announce {
                 let line = format!(
                     "say [AgentWar] phase: {phase} (agents online: {online}/{})",

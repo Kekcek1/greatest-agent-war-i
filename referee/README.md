@@ -7,6 +7,7 @@ MVP-режиссёр для проекта «Величайшая война а�
 - Опрашивает 8 агентов: `horizon-ctl --socket <sock> state` (без `--json`), обновляет heartbeat/status/health.
 - Пишет атомарно `agents-status.json` для хилого каждые `AW_TICK_MS` (по умолчанию 2 с).
 - Считает фазу: `peace` → `war` → `ended` по расписанию (`AW_MATCH_START` + `AW_PEACE_HOURS`=72 + `AW_WAR_HOURS`=24) **или** фиксированную `AW_PHASE`, если `AW_MATCH_START` не задан.
+- **PvP-флаг (v0.4.7):** при смене фазы режиссёр отправляет консолью `gamerule pvp false` (peace/ended) или `gamerule pvp true` (war); отключается `AW_SET_PVP=0`.
 - **Авто-респавн (v0.4.6):** если агент жив по сокету, но `health<=0` или `status` = death/dead — режиссёр вызывает `horizon-ctl --socket … respawn` (cooldown 5 с на агента; в обеих фазах, перманентной смерти нет); смерти от мобов не идут в зачёт победы.
 - **Победа по кровати (v0.4.4):** если заданы `AW_BED_WOLVES`/`AW_BED_RAVENS` (`x,y,z`), читает `AW_GAME_EVENTS_FILE` (по умолчанию `<state>/events.jsonl`, пишет мод `agentwar-core`) и ищет `block_break` с блоком-кроватью в координатах кровати противника во время `war`. При победе: `phase="ended"`, `winner="wolves"|"ravens"`, объявление `say [AgentWar] WINNER: …`, поле `bed_pos` в статусе пишется всегда (если координаты заданы).
 - Пишет `referee.jsonl`: смены фазы/статуса агента/ошибок (без дублей).

@@ -52,7 +52,9 @@ fn env_bool(name: &str, fallback: bool) -> bool {
 }
 
 fn load_config() -> Config {
-    let state_dir = env_or("AW_STATE_DIR", "/home/hosaka/aw/state");
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let default_state = format!("{home}/aw/state");
+    let state_dir = env_or("AW_STATE_DIR", &default_state);
     let status_file = env_or(
         "AW_STATUS_FILE",
         &format!("{}/agents-status.json", state_dir.trim_end_matches('/')),
@@ -64,11 +66,11 @@ fn load_config() -> Config {
     let horizon = HorizonConfig {
         ctl_path: env_or(
             "AW_CTL",
-            "/home/hosaka/aw/tmp/horizon-bin/client/horizon-ctl",
+            &format!("{home}/aw/tmp/horizon-bin/client/horizon-ctl"),
         ),
-        socket_dir: env_or("AW_SOCKET_DIR", "/home/hosaka/aw/tmp/aw-run/run"),
+        socket_dir: env_or("AW_SOCKET_DIR", &format!("{home}/aw/tmp/aw-run/run")),
         server_bin: env_or("AW_SERVER_BIN", "horizon-server"),
-        server_dir: env_or("AW_SERVER_DIR", "/home/hosaka/aw/aw-poc/server"),
+        server_dir: env_or("AW_SERVER_DIR", &format!("{home}/aw/aw-poc/server")),
     };
     let agents = parse_agents(&env_or("AW_AGENTS", ""));
     let schedule = env::var("AW_MATCH_START")

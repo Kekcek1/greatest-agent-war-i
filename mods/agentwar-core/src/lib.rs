@@ -152,8 +152,8 @@ impl Hooks for AgentWarCore {
         let Some(new_state) = level.state_string(event.new) else {
             return;
         };
-        let old_id = block_id(old_state);
-        let new_id = block_id(new_state);
+        let old_id = block_id(&old_state);
+        let new_id = block_id(&new_state);
         if old_id == new_id {
             return;
         }

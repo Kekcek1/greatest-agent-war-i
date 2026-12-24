@@ -2,10 +2,10 @@
 
 MVP-мод для проекта «Величайшая война агентов I»: пишет события сервера в JSONL для внешнего режиссёра.
 
-- Пин: Horizon `ee172b7b26ebc080a62d0914363e5e3c4de68c84` (nightly-2026-12-24, MC 26.4.1), mixins `4b21053b491513f3991272cca1898e39889de06c`.
+- Пин: Horizon `ee172b7b26ebc080a62d0914363e5e3c4de68c84` (nightly-2026-12-24, MC 26.4.1), mixins `4b21053b491513f3991272cca1898e39889de06c`; `capabilities = ["registries"]`.
 - События: `join`, `leave`, `chat`, `death`, `respawn`, `block_break`, `block_place` (только действия игроков; блок-логи для крепости/лимитов).
 - Формат строки: `{"ts": <unix ms>, "type": "...", "actor": "...", "data": {...}}`.
-- Путь файла: env `AGENTWAR_EVENTS_FILE` (по умолчанию `agentwar-events.jsonl` в рабочем каталоге сервера).
-- Сборка (нужен `cargo-horizon-mod` из Horizon `ee172b7…`): `cargo horizon-mod build`, затем `cargo horizon-mod check target/horizon-mod/agentwar_core.hmod`.
-- Установка на сервер: положить `.hmod` в папку модов сервера и включить (по инструкции Tolyan/сервера), перезапустить сервер; события появятся в `AGENTWAR_EVENTS_FILE`.
+- Путь файла: env `AGENTWAR_EVENTS_FILE` (задаётся при запуске сервера; по умолчанию `agentwar-events.jsonl` в рабочем каталоге сервера).
+- Сборка: `cargo horizon-mod check` (SDK), `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo horizon-mod build`, затем `cargo horizon-mod check target/horizon-mod/agentwar_core.hmod`.
+- Установка на сервер (native): `horizon-launcher native-build mods/agentwar-core --server-output <DIR> --version nightly-2026-12-24-ee172b7 --trust-native-code`, затем `config set engine.path=<abs>/DIR/horizon-engine` и restart с `AGENTWAR_EVENTS_FILE=<state>/events.jsonl`.
 - Ограничения MVP: правила фаз/PvP/friendly fire/лимиты пока обеспечивает режиссёр + консоль; мод только логирует.

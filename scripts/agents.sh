@@ -9,7 +9,7 @@ HORIZON_BIN="${HORIZON_BIN:-$ROOT/tmp/horizon-bin/client}"
 CTL="$HORIZON_BIN/horizon-ctl"
 CLIENT="$HORIZON_BIN/horizon-client"
 RESOURCES="${RESOURCES:-$HORIZON_BIN/.local/horizon-client/26.4.1}"
-SERVER_ADDR="${SERVER_ADDR:-127.0.0.1:25565}"
+SERVER_ADDR="${SERVER_ADDR:-localhost:25565}"
 RUN_DIR="${RUN_DIR:-$ROOT/tmp/aw-run}"
 AGENTS="${AGENTS:-Agent01 Agent02 Agent03 Agent04 Agent05 Agent06 Agent07 Agent08}"
 

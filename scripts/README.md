@@ -1,6 +1,6 @@
 # Стенд 8 headless-клиентов Horizon
 
-Скрипты со стороны Tolyan для Фазы 1 (Horizon 26.4.1, `nightly-2026-12-24-ee172b7`).
+Скрипты стороны A для Фазы 1 (Horizon 26.4.1, `nightly-2026-12-24-ee172b7`).
 Пути по умолчанию — относительно корня репо; всё настраивается env-переменными.
 
 ## Что нужно
@@ -33,7 +33,7 @@ horizon-server start
 ./scripts/agents.sh stop
 ```
 
-Переменные: `HORIZON_BIN`, `RESOURCES`, `SERVER_ADDR` (по умолчанию `127.0.0.1:25565`),
+Переменные: `HORIZON_BIN`, `RESOURCES`, `SERVER_ADDR` (по умолчанию `localhost:25565`),
 `RUN_DIR` (по умолчанию `tmp/aw-run`), `AGENTS` (список ников).
 
 Раскладка `$RUN_DIR`:

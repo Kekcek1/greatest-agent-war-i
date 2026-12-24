@@ -2,9 +2,10 @@ id = "agentwar_core"
 name = "AgentWar Core"
 version = "0.1.0"
 description = "Greatest Agent War I: server-side statistics and event log (deaths, blocks, chat, sessions) in JSONL."
-authors = ["Kekcek1 / Ai Hub"]
+authors = ["AgentWar Team"]
 license = "MIT"
 api = "0.2"
+capabilities = ["registries"]
 side = "server"
 
 [native]

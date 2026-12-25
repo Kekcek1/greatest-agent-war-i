@@ -85,7 +85,8 @@ TPS ≥ 19.5, MSPT < 40 мс, суммарная RAM ≤ 8 ГБ. Результ�
 
 ```text
 pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agentNN.sock>
-                 [--allow-macros] [--trace-file <AgentNN-tools.jsonl>] [--agent AgentNN]
+                 [--allow-macros] [--macro-radius 24] [--danger-health 8] [--danger-radius 8]
+                 [--trace-file <AgentNN-tools.jsonl>] [--agent AgentNN]
                  --stdio--> <horizon-ctl> --socket <agentNN.sock> mcp
 ```
 
@@ -102,9 +103,11 @@ pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agen
     сама ищет ближайшее бревно (`find_block`; при отсутствии `log_type` перебирает
     `oak_log`/`birch_log`/…/`pale_oak_log`), идёт `goto --near 2.2`, `look_at`, `break`,
     `collect`, повторяет; возвращает JSON `{ok, logs_collected, items, attempts,
-    stopped_reason, errors, warnings, tool_calls, duration_s}`. Использует только
-    allowlist-инструменты (`state`/`respawn` при смерти, `inventory`, `find_block`, `goto`,
-    `look_at`, `break`, `collect`).
+    stopped_reason, rejected_out_of_radius, macro_radius, errors, warnings, tool_calls,
+    duration_s}`. Использует только allowlist-инструменты (`state`, `entities`, `inventory`,
+    `find_block`, `goto`, `look_at`, `break`, `collect`). Радиус поиска/цели/collect ограничен
+    `min(radius, --macro-radius)`; кандидаты дальше эффективного радиуса от позиции игрока
+    отбрасываются (`stopped_reason: "no_logs_within_radius"`).
   - `macro_craft {item: str, count?: int=1 (1..64)}` — шлёт `chat "!craft <item> <count>"` и
     ждёт системный ответ `[craft] ...`: сначала через `events` (курсор `last`/`since`, новый
     chat-event `[craft]`), с откатом на `messages`, если `events` недоступен; возвращает
@@ -115,10 +118,41 @@ pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agen
     `wooden_pickaxe`, `wooden_axe`, `wooden_sword`; на первой ошибке останавливается и
     помечает оставшиеся `skipped`. **Верстак не ставит**: для 3×3-рецептов его нужно заранее
     поставить в радиусе 4 блоков (иначе ответ `need a crafting table within 4 blocks ...`).
-- Лимиты: общий бюджет макроса `--macro-budget` (по умолчанию 75 с), ожидание ответа крафта
-  `--craft-wait` (6 с), таймаут пересылаемого вызова `--timeout` (90 с). Дочерний процесс
-  запускается только через argv (`ctl`, `--socket`, `sock`, `mcp`), без shell; на EOF/выходе
-  stdin закрывается и процесс завершается (wait → terminate → kill).
+- Лимиты: общий бюджет макроса `--macro-budget` (по умолчанию 75 с; исчерпан → JSON с
+  `ok:false`, `stopped_reason:"time_budget"` и `error:"macro time budget … exhausted"` или
+  ошибкой шага), ожидание ответа крафта `--craft-wait` (6 с), таймаут пересылаемого вызова
+  `--timeout` (90 с). Дочерний процесс запускается только через argv (`ctl`, `--socket`,
+  `sock`, `mcp`), без shell; на EOF/выходе stdin закрывается и процесс завершается
+  (wait → terminate → kill).
+- **Ограничение радиуса макросов** `--macro-radius` (по умолчанию 24 блока, зажимается в
+  1..64): для `macro_chop_tree` радиус `find_block` = `floor(min(radius, --macro-radius))`,
+  `collect` = `min(6, --macro-radius)`, а кандидаты с расстоянием от `state.player.position`
+  (до центра блока) больше эффективного радиуса отбрасываются и считаются в
+  `rejected_out_of_radius`. Если `state` не дал позицию/форма неизвестна — фильтр по
+  расстоянию не применяется, остаётся только целочисленный радиус `find_block` (плюс
+  предупреждение в `warnings`), движение всё равно ограничено этим радиусом.
+- **Danger-abort макросов** (`--danger-health`, по умолчанию 8.0; `--danger-radius`, по
+  умолчанию 8 блоков): перед стартом любого макроса и между шагами (`macro_chop_tree`: перед
+  каждым `goto` и перед `look_at`/`break`; `macro_make_basic_tools`: перед каждым крафтом)
+  прокси дёргает только разрешённые `state` и `entities`:
+  - `dead`/`screen=="dead"`/`health<=0` → `{ok:false, error:"danger: …", aborted:"danger",
+    danger:{reason:"dead",…}}`;
+  - `health < --danger-health` → `reason:"low_health"` (`--danger-health 0` отключает
+    low-health, но не dead);
+  - враждебный моб в пределах `--danger-radius` → `reason:"hostile"` с кратким
+    `{count, hostiles:[{type,distance,id?}]}`; враждебность определяется по
+    `type` (базовые имена из списка `HOSTILE_TYPES`: zombie, skeleton, creeper, spider,
+    enderman, witch, slime, piglin, warden и т.п.; `kind` item/orb игнорируются) или
+    явному `hostile:true`; `--danger-radius 0` отключает проверку сущностей;
+  - макрос останавливается без новых действий; уже выполненные шаги не откатываются
+    (например, `logs_collected`/`results` до аборта сохраняются в JSON), `ok:false`,
+    `isError:true`; опасность проверяется и после `goto` перед `break`.
+  - Ограничения: форма ответов взята из исходников Horizon (`state.player.health/position`,
+    `entities.entities[].type/pos/distance/kind`). Если `state`/`entities` вернули ошибку или
+    неизвестную форму — соответствующий сигнал пропускается (fail-open), макрос продолжает
+    работу; игроки (`type:"minecraft:player"`) в `HOSTILE_TYPES` не входят и danger не
+    вызывают (только мобы или явный `hostile:true`). Проверки `state`/`entities` — обычные
+    downstream `tools/call`, поэтому входят в трассу/`tool_calls`/`tool_time_s` макроса.
 - **Трасса таймингов `--trace-file PATH`** (или env `AW_TRACE_FILE`): на каждый downstream
   `tools/call` — и пересланный агенту разрешённый вызов, и каждый внутренний шаг макросов
   (`find_block`, `goto`, `look_at`, `break`, `collect`, `chat`, `events`, `inventory`, …) —
@@ -232,6 +266,7 @@ python3 scripts/ab-metrics.py state/ab/arm1-r1 state/ab/arm2-r1 --trace <AgentNN
   `logs_collected`, `crafted_items`, `timeouts`/`errors`; при наличии — `tokens`/`cost_usd`.
 - Проверка скриптов на стенде без сервера (фейковый `horizon-ctl` как `.py`, реальные
   сабпроцессы stdio MCP):
-  `python3 scripts/agent-macros.py --self-test` (16 тестов, включая трассу) и
-  `python3 scripts/ab-metrics.py --self-test` (7 тестов, включая слияние с трассой).
-  (Путь `*.py` в `--ctl` запускается через `sys.executable`, обычный `horizon-ctl` — напрямую.)
+  `python3 scripts/agent-macros.py --self-test` (21 тест, включая трассу, радиус, danger-abort
+  и time budget) и `python3 scripts/ab-metrics.py --self-test` (7 тестов, включая слияние
+  с трассой). (Путь `*.py` в `--ctl` запускается через `sys.executable`, обычный
+  `horizon-ctl` — напрямую.)

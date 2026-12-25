@@ -13,6 +13,10 @@
   MCP-сервера (find_block/goto/look_at/break/collect/inventory/state/chat/events/messages);
 - отклоняет любой инструмент вне allowlist (и макросы без флага) ошибкой -32602;
 - ограничивает время каждого вызова и макроса, корректно завершает дочерний процесс;
+- с `--macro-radius` (24), `--danger-health` (8.0), `--danger-radius` (8) ограничивает
+  радиус поиска/движения макросов и прерывает макрос (`aborted:"danger"`) при смерти,
+  низком здоровье или враждебных мобах рядом (проверки `state`/`entities` до старта и
+  между шагами; только allowlist-инструменты);
 - с `--trace-file PATH` (или `AW_TRACE_FILE`) пишет JSONL-трассу таймингов каждого
   downstream `tools/call` (включая шаги макросов): `{"ts":unix_ms,"tool":...,"ms":...,
   "ok":bool,"agent":AgentNN|null}`; только метаданные, без аргументов/ответов, stdout
@@ -59,6 +63,20 @@ DEFAULT_CTL = Path(__file__).resolve().parent.parent / "tmp/horizon-bin/client/h
 DEFAULT_TIMEOUT_S = 90.0
 DEFAULT_MACRO_BUDGET_S = 75.0
 DEFAULT_CRAFT_WAIT_S = 6.0
+DEFAULT_MACRO_RADIUS = 24.0
+DEFAULT_DANGER_HEALTH = 8.0
+DEFAULT_DANGER_RADIUS = 8.0
+
+# Базовые имена враждебных мобов (type из entities без namespace). Игроки/пассивные/дропы
+# сюда не входят: entities отдаёт их с kind=item/orb или type=minecraft:player.
+HOSTILE_TYPES = frozenset({
+    "zombie", "zombie_villager", "husk", "drowned", "skeleton", "stray", "bogged",
+    "wither_skeleton", "creeper", "spider", "cave_spider", "witch", "slime", "magma_cube",
+    "enderman", "blaze", "ghast", "piglin", "piglin_brute", "zombified_piglin", "hoglin",
+    "zoglin", "phantom", "guardian", "elder_guardian", "silverfish", "endermite", "vex",
+    "vindicator", "evoker", "pillager", "ravager", "illusioner", "shulker", "wither",
+    "ender_dragon", "warden", "breeze", "creaking",
+})
 
 MAX_CHOP_COUNT = 16
 MAX_CRAFT_COUNT = 64
@@ -89,21 +107,23 @@ MACRO_TOOL_DEFS = [
         "Chop up to count logs in one call: find nearest log (optional log_type; otherwise "
         "auto-detect common overworld log kinds), walk to it with goto, look_at, break, "
         "collect drops, repeat. Returns concise JSON {ok, logs_collected, items, ...}. "
-        "Uses only normal agent tools.",
+        "Aborts with {error, aborted:'danger', danger:{...}} if dead, low health or a hostile "
+        "mob is near; movement/find_block are bounded by --macro-radius. Uses only normal agent tools.",
         {
             "count": {"type": "integer", "minimum": 1, "maximum": MAX_CHOP_COUNT, "default": 4,
                       "description": "how many log blocks to chop (default 4)"},
             "log_type": {"type": "string",
                          "description": "block id such as oak_log or birch_log; omit to auto-detect"},
             "radius": {"type": "integer", "minimum": 1, "maximum": 64, "default": 32,
-                       "description": "find_block search radius (default 32)"},
+                       "description": "search radius (default 32; capped by --macro-radius, default 24)"},
         },
     ),
     _macro_tool_def(
         "macro_craft",
         "Craft an item through the server-side chat command `!craft <item> [count]` "
         "(2x2 anywhere; 3x3 needs a crafting table within 4 blocks). Waits briefly for the "
-        "system `[craft] ...` reply. Returns concise JSON {ok, reply, crafted?, error?}.",
+        "system `[craft] ...` reply. Aborts with aborted:'danger' if dead/low health/hostile "
+        "near before sending the command. Returns concise JSON {ok, reply, crafted?, error?}.",
         {
             "item": {"type": "string", "description": "item id such as wooden_pickaxe, oak_planks, stick"},
             "count": {"type": "integer", "minimum": 1, "maximum": MAX_CRAFT_COUNT, "default": 1,
@@ -115,8 +135,8 @@ MACRO_TOOL_DEFS = [
         "macro_make_basic_tools",
         "Craft the basic wooden kit in order through `!craft`: crafting_table (skipped if "
         "already carried), wooden_pickaxe, then wooden_axe/wooden_sword unless disabled. "
-        "3x3 tools still need a crafting table PLACED within 4 blocks (this macro does not "
-        "place it). Returns concise JSON {ok, results, error?}.",
+        "Danger is re-checked before each step. 3x3 tools still need a crafting table PLACED "
+        "within 4 blocks (this macro does not place it). Returns concise JSON {ok, results, error?}.",
         {
             "include_axe": {"type": "boolean", "default": True, "description": "also craft wooden_axe"},
             "include_sword": {"type": "boolean", "default": True, "description": "also craft wooden_sword"},
@@ -139,6 +159,12 @@ class MacroValidation(Exception):
 
 class MacroBudgetExceeded(Exception):
     pass
+
+
+class DangerAbort(Exception):
+    def __init__(self, message: str, details: Optional[dict] = None):
+        super().__init__(message)
+        self.details = details or {}
 
 
 class ToolResult:
@@ -427,6 +453,80 @@ def _valid_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _vec3(value: Any) -> Optional[tuple[float, float, float]]:
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        if all(_valid_number(v) for v in value):
+            return float(value[0]), float(value[1]), float(value[2])
+    return None
+
+
+def _parse_state_data(data: Any) -> dict:
+    """Мягкий разбор ответа state (форма Horizon: screen, player.health/position)."""
+    out: dict[str, Any] = {"dead": False, "health": None, "position": None,
+                           "screen": None, "player_present": False}
+    if not isinstance(data, dict):
+        return out
+    screen = data.get("screen")
+    out["screen"] = screen if isinstance(screen, str) else None
+    player = data.get("player")
+    health = None
+    position = None
+    dead = out["screen"] in ("dead", "death") or data.get("dead") is True
+    if isinstance(player, dict):
+        out["player_present"] = True
+        if _valid_number(player.get("health")):
+            health = float(player["health"])
+        if player.get("dead") is True or player.get("is_dead") is True:
+            dead = True
+        position = _vec3(player.get("position")) or _vec3(player.get("block_pos"))
+    # Терпимость к упрощённым/будущим формам: health/position на верхнем уровне.
+    if health is None and _valid_number(data.get("health")):
+        health = float(data["health"])
+    if position is None:
+        position = _vec3(data.get("position")) or _vec3(data.get("block_pos"))
+    if health is not None and health <= 0:
+        dead = True
+    out["health"] = health
+    out["position"] = position
+    out["dead"] = dead
+    return out
+
+
+def _extract_entities(data: Any) -> Optional[list]:
+    """Список сущностей из ответа entities или None, если форма не распознана."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        entities = data.get("entities")
+        if isinstance(entities, list):
+            return entities
+        for key in ("result", "data"):
+            nested = data.get(key)
+            if isinstance(nested, dict) and isinstance(nested.get("entities"), list):
+                return nested["entities"]
+            if isinstance(nested, list):
+                return nested
+    return None
+
+
+def _is_hostile_entity(entity: Any) -> bool:
+    if not isinstance(entity, dict):
+        return False
+    explicit = entity.get("hostile")
+    if isinstance(explicit, bool):
+        return explicit
+    kind = entity.get("kind")
+    if isinstance(kind, str) and kind in ("item", "orb"):
+        return False
+    typ = entity.get("type")
+    if not isinstance(typ, str) or not typ:
+        typ = entity.get("id_type") if isinstance(entity.get("id_type"), str) else ""
+    if not typ:
+        return False
+    base = typ.strip().lower().split(":")[-1]
+    return base in HOSTILE_TYPES
+
+
 def _item_id(value: Any, field: str) -> str:
     if not isinstance(value, str) or not ITEM_RE.match(value.strip().lower()):
         raise MacroValidation(f"{field} must be an item id like wooden_pickaxe or minecraft:oak_log")
@@ -483,12 +583,19 @@ class MacroRunner:
     """Макросы поверх уже разрешённых инструментов MCP; никаких прямых действий в обход."""
 
     def __init__(self, downstream: Downstream, budget: float = DEFAULT_MACRO_BUDGET_S,
-                 craft_wait: float = DEFAULT_CRAFT_WAIT_S):
+                 craft_wait: float = DEFAULT_CRAFT_WAIT_S,
+                 macro_radius: float = DEFAULT_MACRO_RADIUS,
+                 danger_health: float = DEFAULT_DANGER_HEALTH,
+                 danger_radius: float = DEFAULT_DANGER_RADIUS):
         self.downstream = downstream
         self.budget = max(0.3, float(budget))
         self.craft_wait = max(0.1, float(craft_wait))
+        self.radius = max(1.0, min(64.0, float(macro_radius)))
+        self.danger_health = max(0.0, float(danger_health))
+        self.danger_radius = max(0.0, min(64.0, float(danger_radius)))
         self.deadline = time.monotonic() + self.budget
         self.tool_calls = 0
+        self._known_pos: Optional[tuple[float, float, float]] = None
 
     # --- инфраструктура ---
     def _call(self, tool: str, arguments: dict, cap: float) -> ToolResult:
@@ -503,9 +610,12 @@ class MacroRunner:
         started = time.monotonic()
         self.tool_calls = 0
         self.deadline = started + self.budget
+        self._known_pos = None
         try:
             if not isinstance(arguments, dict):
                 raise MacroValidation("arguments must be an object")
+            # Одна проверка опасности до старта макроса (state + entities, только allowlist).
+            self._check_danger()
             if name == "macro_chop_tree":
                 summary = self._chop_tree(arguments)
             elif name == "macro_craft":
@@ -516,6 +626,9 @@ class MacroRunner:
                 raise MacroValidation(f"unknown macro {name}")
         except MacroValidation as exc:
             summary = {"ok": False, "error": str(exc), "stopped_reason": "invalid_arguments"}
+        except DangerAbort as exc:
+            summary = {"ok": False, "error": f"danger: {exc}", "aborted": "danger",
+                       "danger": exc.details}
         except MacroBudgetExceeded as exc:
             summary = {"ok": False, "error": str(exc), "stopped_reason": "time_budget"}
         summary["macro"] = name
@@ -527,29 +640,73 @@ class MacroRunner:
         return summary
 
     # --- общие части ---
+    def _check_danger(self) -> None:
+        """Дешёвая проверка state/entities перед стартом и между шагами; бросает DangerAbort."""
+        st = self._call("state", {}, cap=8)
+        parsed = _parse_state_data(st.data if st.ok else None)
+        if parsed["position"] is not None:
+            self._known_pos = parsed["position"]
+        health = parsed["health"]
+        screen = parsed["screen"]
+        if parsed["dead"] or (health is not None and health <= 0):
+            details = {"reason": "dead", "health": health, "screen": screen}
+            raise DangerAbort(f"dead (screen={screen}, health={health})", details)
+        if health is not None and health < self.danger_health:
+            details = {"reason": "low_health", "health": health, "threshold": self.danger_health}
+            raise DangerAbort(f"health {health:g} < {self.danger_health:g} (threshold)", details)
+        if self.danger_radius <= 0:
+            return
+        ent = self._call("entities", {"radius": self.danger_radius}, cap=8)
+        if not ent.ok:
+            return  # нет данных о сущностях — не выдумываем опасность (fail-open)
+        entities = _extract_entities(ent.data)
+        if entities is None:
+            return  # неизвестная форма ответа entities — пропускаем проверку сущностей
+        hostiles: list[dict[str, Any]] = []
+        for entity in entities:
+            if not _is_hostile_entity(entity):
+                continue
+            dist_val: Optional[float] = None
+            raw_dist = entity.get("distance") if isinstance(entity, dict) else None
+            if _valid_number(raw_dist):
+                dist_val = float(raw_dist)
+            elif isinstance(entity, dict) and self._known_pos is not None:
+                epos = _vec3(entity.get("pos"))
+                if epos is not None:
+                    dist_val = math.dist(self._known_pos, epos)
+            if dist_val is not None and dist_val > self.danger_radius:
+                continue
+            typ = entity.get("type") if isinstance(entity, dict) and isinstance(entity.get("type"), str) else "hostile"
+            info: dict[str, Any] = {"type": typ}
+            if dist_val is not None:
+                info["distance"] = round(dist_val, 2)
+            if isinstance(entity, dict) and _valid_number(entity.get("id")):
+                info["id"] = int(entity["id"])
+            hostiles.append(info)
+        if hostiles:
+            hostiles.sort(key=lambda h: h.get("distance", 1e9))
+            details = {"reason": "hostile", "radius": self.danger_radius,
+                       "count": len(hostiles), "hostiles": hostiles[:5]}
+            first = hostiles[0]
+            dist_text = f" at {first['distance']:g}" if "distance" in first else ""
+            raise DangerAbort(
+                f"{len(hostiles)} hostile within {self.danger_radius:g} blocks "
+                f"({first['type']}{dist_text})", details)
+
     def _player_y(self) -> tuple[Optional[float], str]:
         st = self._call("state", {}, cap=10)
         if not st.ok:
             return None, f"state failed: {st.error}"
-        data = st.data if isinstance(st.data, dict) else {}
-        screen = data.get("screen")
-        player = data.get("player")
-        if screen == "dead":
-            rp = self._call("respawn", {}, cap=10)
-            if not rp.ok:
-                return None, f"respawn failed: {rp.error}"
-            st = self._call("state", {}, cap=10)
-            if not st.ok:
-                return None, f"state failed after respawn: {st.error}"
-            data = st.data if isinstance(st.data, dict) else {}
-            screen = data.get("screen")
-            player = data.get("player")
-        if not isinstance(player, dict):
-            return None, f"no player in state (screen={screen})"
-        pos = player.get("position") or player.get("block_pos")
-        if not (isinstance(pos, list) and len(pos) == 3 and all(_valid_number(v) for v in pos)):
+        parsed = _parse_state_data(st.data)
+        if parsed["dead"]:
+            return None, f"player is dead (screen={parsed['screen']})"
+        pos = parsed["position"]
+        if pos is None:
+            if not parsed["player_present"]:
+                return None, f"no player in state (screen={parsed['screen']})"
             return None, "state has no player position"
-        return math.floor(float(pos[1])), ""
+        self._known_pos = pos
+        return math.floor(pos[1]), ""
 
     # --- macro_chop_tree ---
     def _resolve_log_type(self, log_type: Optional[str], radius: int, errors: list[str]) -> Optional[str]:
@@ -577,7 +734,10 @@ class MacroRunner:
 
     def _chop_tree(self, arguments: dict) -> dict:
         count = _int_arg(arguments, "count", 4, 1, MAX_CHOP_COUNT)
-        radius = _int_arg(arguments, "radius", 32, 1, 64)
+        radius_arg = _int_arg(arguments, "radius", 32, 1, 64)
+        # Радиус find_block/кандидатов/collect ограничен и аргументом, и --macro-radius.
+        effective_radius = min(float(radius_arg), self.radius)
+        find_radius = max(1, min(64, int(math.floor(effective_radius))))
         raw_log_type = arguments.get("log_type")
         log_type = None
         if raw_log_type is not None:
@@ -586,10 +746,20 @@ class MacroRunner:
         summary: dict[str, Any] = {
             "ok": False, "log_type": log_type, "requested": count,
             "logs_collected": 0, "items": {}, "attempts": 0,
+            "rejected_out_of_radius": 0, "macro_radius": self.radius,
             "errors": [], "warnings": [], "stopped_reason": None,
         }
         errors: list[str] = summary["errors"]
         warnings: list[str] = summary["warnings"]
+
+        def apply_danger(exc: DangerAbort) -> dict:
+            summary["ok"] = False
+            summary["aborted"] = "danger"
+            summary["error"] = f"danger: {exc}"
+            summary["danger"] = exc.details
+            summary["errors"] = errors[-6:]
+            summary["warnings"] = warnings[-4:]
+            return summary
 
         try:
             player_y, state_err = self._player_y()
@@ -597,6 +767,8 @@ class MacroRunner:
                 summary["error"] = state_err
                 summary["stopped_reason"] = "state_failed"
                 return summary
+            if self._known_pos is None:
+                warnings.append("player position unknown: radius filter relies on find_block radius")
             inv_before = self._call("inventory", {}, cap=12)
             if not inv_before.ok:
                 summary["error"] = f"inventory failed: {inv_before.error}"
@@ -604,7 +776,7 @@ class MacroRunner:
                 return summary
             counts_before = inv_before.data.get("counts") if isinstance(inv_before.data, dict) else {}
             if not log_type:
-                log_type = self._resolve_log_type(None, radius, errors)
+                log_type = self._resolve_log_type(None, find_radius, errors)
                 summary["log_type"] = log_type
                 if not log_type:
                     summary["stopped_reason"] = "no_logs_found"
@@ -621,7 +793,7 @@ class MacroRunner:
                     if _now_remaining(self.deadline) <= 0.5:
                         stop_reason = "time_budget"
                         break
-                    fb = self._call("find_block", {"block": log_type, "radius": radius}, cap=20)
+                    fb = self._call("find_block", {"block": log_type, "radius": find_radius}, cap=20)
                     if not fb.ok:
                         errors.append(f"find_block {log_type}: {fb.error}")
                         stop_reason = "find_block_failed"
@@ -629,14 +801,26 @@ class MacroRunner:
                     data = fb.data if isinstance(fb.data, dict) else {}
                     nearest = data.get("nearest")
                     candidates: list[tuple[int, int, int]] = []
+                    rejected_now = False
                     if isinstance(nearest, list):
                         for entry in nearest:
-                            if isinstance(entry, dict):
-                                pos = _pos3(entry.get("pos"))
-                                if pos is not None and pos not in attempted:
-                                    candidates.append(pos)
+                            if not isinstance(entry, dict):
+                                continue
+                            pos = _pos3(entry.get("pos"))
+                            if pos is None or pos in attempted:
+                                continue
+                            if self._known_pos is not None:
+                                center = (pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5)
+                                if math.dist(self._known_pos, center) > effective_radius:
+                                    attempted.add(pos)
+                                    summary["rejected_out_of_radius"] += 1
+                                    rejected_now = True
+                                    continue
+                            candidates.append(pos)
                     if not candidates:
-                        stop_reason = "no_more_logs"
+                        stop_reason = ("no_logs_within_radius"
+                                       if (rejected_now or summary["rejected_out_of_radius"] > 0)
+                                       else "no_more_logs")
                         break
                     pos = candidates[0]
                     attempted.add(pos)
@@ -645,6 +829,9 @@ class MacroRunner:
                         break
                     summary["attempts"] = len(attempted)
                     x, y, z = pos
+
+                    # Danger между шагами: перед перемещением.
+                    self._check_danger()
 
                     remaining = _now_remaining(self.deadline)
                     goto_timeout = max(1.0, min(20.0, remaining - 1.5))
@@ -659,9 +846,13 @@ class MacroRunner:
                         errors.append(f"goto {list(pos)}: {g.error}")
                         continue
                     if isinstance(g.data, dict):
-                        arrived = g.data.get("position")
-                        if isinstance(arrived, list) and len(arrived) == 3 and _valid_number(arrived[1]):
-                            player_y = math.floor(float(arrived[1]))
+                        arrived = _vec3(g.data.get("position"))
+                        if arrived is not None:
+                            player_y = math.floor(arrived[1])
+                            self._known_pos = arrived
+
+                    # Danger между шагами: после перехода, перед взглядом/break.
+                    self._check_danger()
 
                     la = self._call("look_at", {
                         "x": x + 0.5, "y": y + 0.5, "z": z + 0.5,
@@ -685,15 +876,21 @@ class MacroRunner:
                     summary["logs_collected"] = logs
                     remaining = _now_remaining(self.deadline)
                     if remaining > 0.8:
-                        co = self._call("collect", {"radius": 6}, cap=min(10.0, remaining))
+                        collect_radius = max(1.0, min(6.0, effective_radius))
+                        co = self._call("collect", {"radius": float(collect_radius)}, cap=min(10.0, remaining))
                         if not co.ok:
                             warnings.append(f"collect: {co.error}")
             except MacroBudgetExceeded as exc:
                 stop_reason = "time_budget"
                 errors.append(str(exc))
+            except DangerAbort as exc:
+                return apply_danger(exc)
 
             if failures and logs == 0 and stop_reason == "count_reached":
                 stop_reason = "all_attempts_failed"
+            # Бюджет мог истечь внутри последнего downstream-вызова (таймаут).
+            if logs < count and _now_remaining(self.deadline) <= 0.35:
+                stop_reason = "time_budget"
             summary["stopped_reason"] = stop_reason
             summary["ok"] = logs > 0
 
@@ -708,14 +905,17 @@ class MacroRunner:
             if not summary["ok"]:
                 summary["error"] = {
                     "no_more_logs": f"no {log_type} blocks found nearby",
+                    "no_logs_within_radius": f"no {log_type} within macro radius {effective_radius:g} blocks",
                     "no_logs_found": "no logs found nearby",
                     "find_block_failed": "find_block failed",
-                    "time_budget": "macro time budget exhausted",
+                    "time_budget": f"macro time budget {self.budget:g}s exhausted",
                     "all_attempts_failed": "could not reach or break any candidate log",
                 }.get(stop_reason, stop_reason or "no logs collected")
             summary["errors"] = errors[-6:]
             summary["warnings"] = warnings[-4:]
             return summary
+        except DangerAbort as exc:
+            return apply_danger(exc)
         except MacroBudgetExceeded as exc:
             summary["stopped_reason"] = "time_budget"
             summary["error"] = str(exc)
@@ -841,35 +1041,41 @@ class MacroRunner:
 
         results: list[dict] = []
         ok_all = True
-        for index, item in enumerate(wanted):
-            have = _count_of(counts, item)
-            if have > 0:
-                results.append({"item": item, "status": "already_have", "count": have})
-                continue
-            res = self._craft_once(item, 1)
-            entry: dict[str, Any] = {"item": item}
-            if res.get("ok"):
-                entry.update({"status": "crafted", "reply": res.get("reply")})
-                if res.get("crafted") is not None:
-                    entry["crafted"] = res["crafted"]
-                if res.get("crafted_item"):
-                    entry["crafted_item"] = res["crafted_item"]
-            else:
-                entry.update({"status": "failed", "reply": res.get("reply"),
-                              "error": res.get("error") or "craft failed"})
-                if res.get("kind"):
-                    entry["kind"] = res["kind"]
-                ok_all = False
-            results.append(entry)
-            if not res.get("ok"):
-                for rest in wanted[index + 1:]:
-                    if _count_of(counts, rest) > 0:
-                        results.append({"item": rest, "status": "already_have",
-                                        "count": _count_of(counts, rest)})
-                    else:
-                        results.append({"item": rest, "status": "skipped",
-                                        "reason": "previous step failed"})
-                break
+        try:
+            for index, item in enumerate(wanted):
+                # Danger между шагами: перед каждым следующим крафтом.
+                self._check_danger()
+                have = _count_of(counts, item)
+                if have > 0:
+                    results.append({"item": item, "status": "already_have", "count": have})
+                    continue
+                res = self._craft_once(item, 1)
+                entry: dict[str, Any] = {"item": item}
+                if res.get("ok"):
+                    entry.update({"status": "crafted", "reply": res.get("reply")})
+                    if res.get("crafted") is not None:
+                        entry["crafted"] = res["crafted"]
+                    if res.get("crafted_item"):
+                        entry["crafted_item"] = res["crafted_item"]
+                else:
+                    entry.update({"status": "failed", "reply": res.get("reply"),
+                                  "error": res.get("error") or "craft failed"})
+                    if res.get("kind"):
+                        entry["kind"] = res["kind"]
+                    ok_all = False
+                results.append(entry)
+                if not res.get("ok"):
+                    for rest in wanted[index + 1:]:
+                        if _count_of(counts, rest) > 0:
+                            results.append({"item": rest, "status": "already_have",
+                                            "count": _count_of(counts, rest)})
+                        else:
+                            results.append({"item": rest, "status": "skipped",
+                                            "reason": "previous step failed"})
+                    break
+        except DangerAbort as exc:
+            return {"ok": False, "results": results, "aborted": "danger",
+                    "error": f"danger: {exc}", "danger": exc.details}
         summary: dict[str, Any] = {"ok": ok_all, "results": results}
         if not ok_all:
             failed = next((r for r in results if r.get("status") == "failed"), None)
@@ -907,8 +1113,13 @@ def _forward(downstream: Downstream, msg: dict, timeout: float) -> dict:
 
 
 def run_proxy(downstream: Downstream, allow_macros: bool, call_timeout: float,
-              macro_budget: float, craft_wait: float) -> int:
-    runner = MacroRunner(downstream, budget=macro_budget, craft_wait=craft_wait)
+              macro_budget: float, craft_wait: float,
+              macro_radius: float = DEFAULT_MACRO_RADIUS,
+              danger_health: float = DEFAULT_DANGER_HEALTH,
+              danger_radius: float = DEFAULT_DANGER_RADIUS) -> int:
+    runner = MacroRunner(downstream, budget=macro_budget, craft_wait=craft_wait,
+                         macro_radius=macro_radius, danger_health=danger_health,
+                         danger_radius=danger_radius)
     server_info: Optional[dict] = None
     try:
         for raw_line in sys.stdin:
@@ -1015,7 +1226,10 @@ def run_proxy(downstream: Downstream, allow_macros: bool, call_timeout: float,
     return 0
 
 
-def _standalone_json(downstream: Downstream, payload: str, budget: float, craft_wait: float) -> int:
+def _standalone_json(downstream: Downstream, payload: str, budget: float, craft_wait: float,
+                     macro_radius: float = DEFAULT_MACRO_RADIUS,
+                     danger_health: float = DEFAULT_DANGER_HEALTH,
+                     danger_radius: float = DEFAULT_DANGER_RADIUS) -> int:
     try:
         obj = json.loads(payload)
     except ValueError as exc:
@@ -1032,7 +1246,9 @@ def _standalone_json(downstream: Downstream, payload: str, budget: float, craft_
         print(json.dumps({"ok": False, "error": f"unknown macro: {name!r}; expected one of {list(MACRO_TOOL_NAMES)}"},
                          ensure_ascii=False))
         return 2
-    runner = MacroRunner(downstream, budget=budget, craft_wait=craft_wait)
+    runner = MacroRunner(downstream, budget=budget, craft_wait=craft_wait,
+                         macro_radius=macro_radius, danger_health=danger_health,
+                         danger_radius=danger_radius)
     summary = runner.run(name, arguments)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0 if summary.get("ok") else 1
@@ -1057,6 +1273,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help=f"total macro execution budget, seconds (default {DEFAULT_MACRO_BUDGET_S:g})")
     parser.add_argument("--craft-wait", type=float, default=DEFAULT_CRAFT_WAIT_S,
                         help=f"how long to wait for a [craft] reply, seconds (default {DEFAULT_CRAFT_WAIT_S:g})")
+    parser.add_argument("--macro-radius", type=float, default=DEFAULT_MACRO_RADIUS,
+                        help=f"max search/target distance for macros, blocks, 1..64 "
+                             f"(default {DEFAULT_MACRO_RADIUS:g})")
+    parser.add_argument("--danger-health", type=float, default=DEFAULT_DANGER_HEALTH,
+                        help=f"abort macros when health is below this, 0 disables low-health check "
+                             f"(default {DEFAULT_DANGER_HEALTH:g})")
+    parser.add_argument("--danger-radius", type=float, default=DEFAULT_DANGER_RADIUS,
+                        help=f"entities radius checked for hostiles before/between macro steps, "
+                             f"0 disables (default {DEFAULT_DANGER_RADIUS:g})")
     parser.add_argument("--trace-file", default=os.environ.get("AW_TRACE_FILE"),
                         help="append JSONL timing records of downstream tools/call to this file "
                              "(or AW_TRACE_FILE); arguments and outputs are never logged")
@@ -1077,8 +1302,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     try:
         if args.json is not None:
-            return _standalone_json(downstream, args.json, args.macro_budget, args.craft_wait)
-        return run_proxy(downstream, args.allow_macros, args.timeout, args.macro_budget, args.craft_wait)
+            return _standalone_json(downstream, args.json, args.macro_budget, args.craft_wait,
+                                    macro_radius=args.macro_radius,
+                                    danger_health=args.danger_health,
+                                    danger_radius=args.danger_radius)
+        return run_proxy(downstream, args.allow_macros, args.timeout, args.macro_budget, args.craft_wait,
+                         macro_radius=args.macro_radius, danger_health=args.danger_health,
+                         danger_radius=args.danger_radius)
     finally:
         downstream.close()
 
@@ -1093,12 +1323,17 @@ MODE = os.environ.get("FAKE_MODE", "")
 TRACE = os.environ.get("FAKE_TRACE")
 ALLOWED = __ALLOWED__
 FORBIDDEN = ["quit", "launch", "give", "setblock", "camera", "screenshot", "world_delete"]
-world = [[10 + i, 64, 0] for i in range(int(os.environ.get("FAKE_LOGS", "6")))]
+world = [[int(os.environ.get("FAKE_LOG_X", "10")) + i, 64, 0]
+         for i in range(int(os.environ.get("FAKE_LOGS", "6")))]
 inventory = {"minecraft:oak_log": 0}
 if os.environ.get("FAKE_INV"):
     inventory = json.loads(os.environ["FAKE_INV"])
 events = []
 seq = 0
+HOSTILE_START = os.environ.get("FAKE_HOSTILE", "")
+hostile_active = HOSTILE_START
+HOSTILE_AFTER = os.environ.get("FAKE_HOSTILE_AFTER_BREAK") == "1"
+HOSTILE_DISTANCE = float(os.environ.get("FAKE_HOSTILE_DISTANCE", "2.5"))
 
 def trace(name, args):
     if TRACE:
@@ -1109,11 +1344,24 @@ def text_result(obj, is_error=False):
     return {"content": [{"type": "text", "text": json.dumps(obj)}], "isError": is_error}
 
 def handle_call(name, args):
-    global inventory, events, seq
+    global inventory, events, seq, hostile_active
     trace(name, args)
     if name == "state":
-        return text_result({"screen": "playing", "player": {
-            "position": [0.5, 64.0, 0.5], "block_pos": [0, 64, 0], "health": 20}})
+        health = float(os.environ.get("FAKE_HEALTH", "20"))
+        dead = health <= 0 or os.environ.get("FAKE_DEAD") == "1"
+        return text_result({"screen": "dead" if dead else "playing", "player": {
+            "position": [0.5, 64.0, 0.5], "block_pos": [0, 64, 0],
+            "health": health, "dead": dead}})
+    if name == "entities":
+        radius = args.get("radius", 32)
+        ents = []
+        if hostile_active:
+            ents.append({"id": 99, "kind": "mob", "type": hostile_active,
+                         "pos": [HOSTILE_DISTANCE, 64.0, 0.0],
+                         "distance": HOSTILE_DISTANCE, "health": 20})
+        return text_result({"entities": ents, "radius": radius, "type": None,
+                            "tracked": {"mobs": len(ents), "items": 0, "orbs": 0},
+                            "loaded_chunks": 1})
     if name == "inventory":
         return text_result({"selected": 1, "held": None, "counts": dict(inventory)})
     if name == "find_block":
@@ -1131,11 +1379,13 @@ def handle_call(name, args):
         return text_result({"ok": True, "yaw": 0.0, "pitch": 0.0})
     if name == "break":
         if MODE == "hang_break":
-            time.sleep(3.0)
+            time.sleep(float(os.environ.get("FAKE_HANG_S", "3.0")))
         pos = [args.get("x"), args.get("y"), args.get("z")]
         if pos in world:
             world[world.index(pos)] = None
             inventory["minecraft:oak_log"] = inventory.get("minecraft:oak_log", 0) + 1
+            if HOSTILE_AFTER and not hostile_active:
+                hostile_active = HOSTILE_START or "minecraft:zombie"
             return text_result({"ok": True, "block_before": "oak_log", "block": "air",
                                 "drops": {"oak_log": 1},
                                 "picked_up": {"minecraft:oak_log": 1}, "held": None})
@@ -1657,6 +1907,160 @@ class AgentMacrosTests(unittest.TestCase):
         summary = json.loads(proc.stdout)  # stdout остаётся чистым JSON даже с warning
         self.assertTrue(summary["ok"])
         self.assertIn("trace file", proc.stderr.lower())
+
+    def test_macro_radius_rejects_far_logs_and_normal_works(self) -> None:
+        # Лог на x=10 (~10.05 блока от игрока 0.5,64,0.5): при --macro-radius 8 отвергается.
+        client = self._client(allow_macros=True, extra_args=["--macro-radius", "8"])
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["logs_collected"], 0)
+        self.assertEqual(summary["stopped_reason"], "no_logs_within_radius")
+        self.assertIn("macro radius", summary["error"])
+        self.assertGreaterEqual(summary["rejected_out_of_radius"], 1)
+        self.assertEqual(client.close(), 0)
+        entries = self._trace_entries()
+        tools = [e["tool"] for e in entries]
+        self.assertNotIn("goto", tools)
+        self.assertNotIn("break", tools)
+        find_calls = [e for e in entries if e["tool"] == "find_block"]
+        self.assertTrue(find_calls)
+        self.assertTrue(all(e["args"]["radius"] <= 8 for e in find_calls), find_calls)
+        ent_calls = [e for e in entries if e["tool"] == "entities"]
+        self.assertTrue(ent_calls)
+        self.assertTrue(all(e["args"]["radius"] <= 8 for e in ent_calls), ent_calls)
+
+        # Тот же лог в радиусе 16 проходит штатно; find_block/entities ограничены.
+        self.trace = self.tmp / "trace-radius-ok.jsonl"
+        client = self._client(allow_macros=True, extra_args=["--macro-radius", "16"])
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["logs_collected"], 1)
+        self.assertEqual(summary["rejected_out_of_radius"], 0)
+        self.assertEqual(client.close(), 0)
+        entries = self._trace_entries()
+        find_calls = [e for e in entries if e["tool"] == "find_block"]
+        self.assertTrue(find_calls and all(e["args"]["radius"] <= 16 for e in find_calls), find_calls)
+
+    def test_macro_time_budget_returns_clear_error_json(self) -> None:
+        client = self._client(allow_macros=True,
+                              extra_args=["--macro-budget", "0.5"],
+                              env={"FAKE_MODE": "hang_break", "FAKE_HANG_S": "1.2"})
+        client.initialize()
+        started = time.monotonic()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"}, timeout=10)
+        elapsed = time.monotonic() - started
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["logs_collected"], 0)
+        self.assertEqual(summary["stopped_reason"], "time_budget")
+        self.assertIn("budget", summary["error"])
+        self.assertIn("duration_s", summary)
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(client.close(), 0)
+
+    def test_macro_danger_low_health_dead_and_threshold_override(self) -> None:
+        # health 5 < default --danger-health 8 -> abort до любых goto/break/chat.
+        client = self._client(allow_macros=True, env={"FAKE_HEALTH": "5"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["aborted"], "danger")
+        self.assertEqual(summary["danger"]["reason"], "low_health")
+        self.assertEqual(summary["danger"]["health"], 5.0)
+        self.assertEqual(summary["danger"]["threshold"], 8.0)
+        self.assertIn("danger", summary["error"])
+        tools = [e["tool"] for e in self._trace_entries()]
+        self.assertNotIn("goto", tools)
+        self.assertNotIn("break", tools)
+        # macro_craft тоже абортится до chat.
+        reply = client.call_tool("macro_craft", {"item": "stick"})
+        summary_craft, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertEqual(summary_craft["aborted"], "danger")
+        self.assertNotIn("chat", [e["tool"] for e in self._trace_entries()])
+        self.assertEqual(client.close(), 0)
+
+        # --danger-health 4: health 5 выше порога -> штатная работа.
+        self.trace = self.tmp / "trace-threshold.jsonl"
+        client = self._client(allow_macros=True, extra_args=["--danger-health", "4"],
+                              env={"FAKE_HEALTH": "5"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        self.assertEqual(summary["logs_collected"], 1)
+        self.assertEqual(client.close(), 0)
+
+        # screen=dead -> aborted danger, reason dead.
+        self.trace = self.tmp / "trace-dead.jsonl"
+        client = self._client(allow_macros=True, env={"FAKE_DEAD": "1"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertEqual(summary["aborted"], "danger")
+        self.assertEqual(summary["danger"]["reason"], "dead")
+        self.assertEqual(client.close(), 0)
+
+    def test_macro_danger_hostile_entity_abort_and_far_hostile_ok(self) -> None:
+        client = self._client(allow_macros=True, env={"FAKE_HOSTILE": "minecraft:zombie"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertEqual(summary["aborted"], "danger")
+        self.assertEqual(summary["danger"]["reason"], "hostile")
+        self.assertEqual(summary["danger"]["count"], 1)
+        self.assertEqual(summary["danger"]["hostiles"][0]["type"], "minecraft:zombie")
+        self.assertIn("hostile", summary["error"])
+        tools = [e["tool"] for e in self._trace_entries()]
+        self.assertNotIn("goto", tools)
+        self.assertNotIn("break", tools)
+        reply = client.call_tool("macro_craft", {"item": "stick"})
+        summary_craft, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertEqual(summary_craft["aborted"], "danger")
+        self.assertNotIn("chat", [e["tool"] for e in self._trace_entries()])
+        self.assertEqual(client.close(), 0)
+
+        # Враг дальше --danger-radius (12 > 8) игнорируется -> обычный путь.
+        self.trace = self.tmp / "trace-far-hostile.jsonl"
+        client = self._client(allow_macros=True,
+                              env={"FAKE_HOSTILE": "minecraft:zombie", "FAKE_HOSTILE_DISTANCE": "12"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 1, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        self.assertEqual(summary["logs_collected"], 1)
+        self.assertEqual(client.close(), 0)
+
+    def test_macro_danger_between_steps_aborts_with_partial_progress(self) -> None:
+        # После первого break появляется зомби; второй шаг (goto) не начинается.
+        client = self._client(allow_macros=True, env={"FAKE_HOSTILE_AFTER_BREAK": "1"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 2, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["aborted"], "danger")
+        self.assertEqual(summary["danger"]["reason"], "hostile")
+        self.assertEqual(summary["logs_collected"], 1)
+        self.assertGreaterEqual(summary["attempts"], 1)
+        tools = [e["tool"] for e in self._trace_entries()]
+        self.assertEqual(tools.count("break"), 1)
+        after_break = tools[tools.index("break") + 1:]
+        self.assertNotIn("goto", after_break)
+        self.assertNotIn("look_at", after_break)
+        self.assertEqual(client.close(), 0)
 
     def test_standalone_json_mode(self) -> None:
         env = dict(os.environ)

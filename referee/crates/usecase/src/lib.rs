@@ -14,25 +14,34 @@ pub struct AgentSpec {
     pub team: Team,
 }
 
+/// Состав 6+6 по умолчанию: Волки — Agent09–Agent14, Вороны — Agent01–Agent06.
+pub const DEFAULT_AGENT_NAMES: [&str; 12] = [
+    "Agent09", "Agent10", "Agent11", "Agent12", "Agent13", "Agent14", "Agent01", "Agent02",
+    "Agent03", "Agent04", "Agent05", "Agent06",
+];
+
 pub fn default_agents() -> Vec<AgentSpec> {
-    [
-        "Agent01", "Agent02", "Agent03", "Agent04", "Agent05", "Agent06", "Agent07", "Agent08",
-    ]
-    .into_iter()
-    .map(|name| AgentSpec {
-        name: name.to_string(),
-        team: team_for_agent(name).unwrap_or(Team::Wolves),
-    })
-    .collect()
+    DEFAULT_AGENT_NAMES
+        .iter()
+        .filter_map(|name| {
+            team_for_agent(name).map(|team| AgentSpec {
+                name: (*name).to_string(),
+                team,
+            })
+        })
+        .collect()
 }
 
+/// Разбирает `AW_AGENTS`; имена вне состава 6+6 (включая Agent07/Agent08) игнорируются.
 pub fn parse_agents(raw: &str) -> Vec<AgentSpec> {
     let mut result = Vec::new();
     for token in raw.split(|c: char| c.is_whitespace() || c == ',') {
         if token.is_empty() {
             continue;
         }
-        let team = team_for_agent(token).unwrap_or(Team::Wolves);
+        let Some(team) = team_for_agent(token) else {
+            continue;
+        };
         result.push(AgentSpec {
             name: token.to_string(),
             team,
@@ -318,8 +327,8 @@ mod tests {
     #[test]
     fn snapshot_matches_healer_contract() {
         let probes = vec![
-            probe("Agent01", true, "playing", Some(20.0)),
-            probe("Agent05", false, "error", None),
+            probe("Agent09", true, "playing", Some(20.0)),
+            probe("Agent01", false, "error", None),
         ];
         let snapshot = build_snapshot(2_000, "peace", true, None, &probes);
         assert_eq!(snapshot.updated_at, 2_000);
@@ -392,7 +401,7 @@ mod tests {
             ravens: Some([-10, 64, -10]),
         };
         let break_raven_bed = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [-10, 64, -10],
         };
@@ -405,25 +414,25 @@ mod tests {
             Some(Team::Wolves)
         );
         let own_bed = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [10, 64, 10],
         };
         assert_eq!(bed_winner(&[own_bed], &beds, true), None);
         let wrong_block = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:stone".to_string(),
             pos: [-10, 64, -10],
         };
         assert_eq!(bed_winner(&[wrong_block], &beds, true), None);
 
         let head_x = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [-9, 64, -10], // соседняя половина по x+1
         };
         let head_z = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [-10, 64, -11], // соседняя половина по z-1
         };
@@ -447,7 +456,7 @@ mod tests {
             [-12, 64, -10], // далеко по x при том же z
         ] {
             let miss = BedBreakEvent {
-                actor: "Agent02".to_string(),
+                actor: "Agent09".to_string(),
                 block: "minecraft:red_bed".to_string(),
                 pos,
             };
@@ -459,7 +468,7 @@ mod tests {
         }
 
         let own_bed_head = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [11, 64, 10],
         };
@@ -470,8 +479,14 @@ mod tests {
             pos: [-9, 64, -10],
         };
         assert_eq!(bed_winner(&[non_agent], &beds, true), None);
+        let excluded_agent = BedBreakEvent {
+            actor: "Agent07".to_string(),
+            block: "minecraft:red_bed".to_string(),
+            pos: [-9, 64, -10],
+        };
+        assert_eq!(bed_winner(&[excluded_agent], &beds, true), None);
         let stone_head = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:stone".to_string(),
             pos: [-9, 64, -10],
         };
@@ -485,22 +500,22 @@ mod tests {
             ravens: Some([96, 136, -36]),
         };
         let break_wolves_foot = BedBreakEvent {
-            actor: "Agent05".to_string(),
+            actor: "Agent01".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [84, 132, -36],
         };
         let break_wolves_head = BedBreakEvent {
-            actor: "Agent06".to_string(),
+            actor: "Agent02".to_string(),
             block: "minecraft:white_bed".to_string(),
             pos: [84, 132, -35],
         };
         let break_ravens_head = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent10".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [96, 136, -35],
         };
         let break_ravens_side = BedBreakEvent {
-            actor: "Agent03".to_string(),
+            actor: "Agent11".to_string(),
             block: "minecraft:bed".to_string(),
             pos: [97, 136, -36],
         };
@@ -522,13 +537,13 @@ mod tests {
         );
         // Своя кровать (в том числе вторая половина) не даёт победы.
         let wolves_break_own_head = BedBreakEvent {
-            actor: "Agent02".to_string(),
+            actor: "Agent09".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [84, 132, -35],
         };
         assert_eq!(bed_winner(&[wolves_break_own_head], &beds, true), None);
         let raven_breaks_own_head = BedBreakEvent {
-            actor: "Agent07".to_string(),
+            actor: "Agent05".to_string(),
             block: "minecraft:red_bed".to_string(),
             pos: [96, 136, -35],
         };
@@ -539,10 +554,40 @@ mod tests {
 
     #[test]
     fn agents_parse_defaults_and_custom() {
-        assert_eq!(default_agents().len(), 8);
-        let custom = parse_agents("Agent01, Agent02");
+        let defaults = default_agents();
+        assert_eq!(defaults.len(), 12);
+        assert_eq!(
+            defaults
+                .iter()
+                .filter(|agent| agent.team == Team::Wolves)
+                .count(),
+            6
+        );
+        assert_eq!(
+            defaults
+                .iter()
+                .filter(|agent| agent.team == Team::Ravens)
+                .count(),
+            6
+        );
+        let names: Vec<&str> = defaults.iter().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, DEFAULT_AGENT_NAMES);
+        assert!(!names.contains(&"Agent07"));
+        assert!(!names.contains(&"Agent08"));
+        assert_eq!(parse_agents("").len(), 12);
+        let custom = parse_agents("Agent09, Agent01");
         assert_eq!(custom.len(), 2);
-        assert_eq!(parse_agents("").len(), 8);
+        assert_eq!(custom[0].name, "Agent09");
+        assert_eq!(custom[0].team, Team::Wolves);
+        assert_eq!(custom[1].name, "Agent01");
+        assert_eq!(custom[1].team, Team::Ravens);
+        let filtered = parse_agents("Agent07 Agent08 Agent10,Agent02");
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].name, "Agent10");
+        assert_eq!(filtered[0].team, Team::Wolves);
+        assert_eq!(filtered[1].name, "Agent02");
+        assert_eq!(filtered[1].team, Team::Ravens);
+        assert_eq!(parse_agents("Agent07 Agent08").len(), 12);
     }
 
     fn death(ts: u64, victim: &str, killer: Option<&str>) -> DeathEvent {
@@ -556,13 +601,15 @@ mod tests {
     #[test]
     fn pvp_kills_count_enemy_agents_only_in_war_window() {
         let deaths = [
-            death(1_500, "Agent05", Some("Agent02")), // wolves kill before war starts: ignored
-            death(2_100, "Agent05", Some("Agent02")), // wolves kill in war: counted
-            death(2_200, "Agent01", Some("Agent05")), // ravens kill in war: counted
-            death(2_300, "Agent03", Some("Agent03")), // friendly: ignored
-            death(2_400, "Agent04", None),            // mob/env death: ignored
-            death(2_500, "Agent06", Some("Zombie")),  // non-agent killer: ignored
-            death(3_100, "Agent07", Some("Agent04")), // after war end: ignored
+            death(1_500, "Agent01", Some("Agent09")), // wolves kill before war starts: ignored
+            death(2_100, "Agent01", Some("Agent09")), // wolves kill in war: counted
+            death(2_200, "Agent09", Some("Agent01")), // ravens kill in war: counted
+            death(2_300, "Agent02", Some("Agent02")), // friendly: ignored
+            death(2_400, "Agent03", None),            // mob/env death: ignored
+            death(2_500, "Agent04", Some("Zombie")),  // non-agent killer: ignored
+            death(2_600, "Agent07", Some("Agent09")), // Agent07 excluded: ignored
+            death(2_700, "Agent01", Some("Agent08")), // Agent08 excluded: ignored
+            death(3_100, "Agent05", Some("Agent10")), // after war end: ignored
         ];
         let kills = pvp_kills(&deaths, Some(2_000), Some(3_000));
         assert_eq!(
@@ -583,9 +630,9 @@ mod tests {
     #[test]
     fn timeout_winner_picks_more_kills_and_open_bounds() {
         let deaths = [
-            death(10, "Agent05", Some("Agent01")),
-            death(20, "Agent06", Some("Agent03")),
-            death(30, "Agent02", Some("Agent06")),
+            death(10, "Agent01", Some("Agent09")),
+            death(20, "Agent02", Some("Agent10")),
+            death(30, "Agent09", Some("Agent01")),
         ];
         let kills = pvp_kills(&deaths, None, None);
         assert_eq!(
@@ -626,14 +673,16 @@ mod tests {
     #[test]
     fn pvp_damage_sums_enemy_agents_in_war_window() {
         let hits = [
-            hit(1_500, "Agent02", "Agent05", 9.0),  // before war: ignored
-            hit(2_100, "Agent02", "Agent05", 4.5),  // wolves in war
-            hit(2_200, "Agent05", "Agent01", 2.25), // ravens in war
-            hit(2_300, "Agent03", "Agent04", 9.0),  // same tribe: ignored
-            hit(2_400, "Zombie", "Agent03", 5.0),   // non-agent attacker: ignored
-            hit(2_500, "Agent06", "Zombie", 5.0),   // non-agent victim: ignored
-            hit(3_000, "Agent07", "Agent02", 7.0),  // war end is exclusive: ignored
-            hit(2_600, "Agent01", "Agent06", 0.0),  // zero damage: counted as zero
+            hit(1_500, "Agent09", "Agent01", 9.0),  // before war: ignored
+            hit(2_100, "Agent09", "Agent01", 4.5),  // wolves in war
+            hit(2_200, "Agent01", "Agent09", 2.25), // ravens in war
+            hit(2_300, "Agent02", "Agent03", 9.0),  // same tribe: ignored
+            hit(2_400, "Zombie", "Agent02", 5.0),   // non-agent attacker: ignored
+            hit(2_500, "Agent04", "Zombie", 5.0),   // non-agent victim: ignored
+            hit(2_600, "Agent07", "Agent09", 5.0),  // Agent07 excluded: ignored
+            hit(2_700, "Agent09", "Agent08", 5.0),  // Agent08 excluded: ignored
+            hit(3_000, "Agent05", "Agent09", 7.0),  // war end is exclusive: ignored
+            hit(2_800, "Agent06", "Agent10", 0.0),  // zero damage: counted as zero
         ];
         let damage = pvp_damage(&hits, Some(2_000), Some(3_000));
         assert_eq!(

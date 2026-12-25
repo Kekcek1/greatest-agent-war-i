@@ -72,6 +72,112 @@ horizon-ctl --socket "$RUN_DIR/run/agent01.sock" --json state
 Смоук одного агента: `state` → `find_block` → `goto` → `break` → `collect` → `inventory` →
 `open_inventory` + `click_slot` → `chat` → `events`/`wait_for`.
 
+## LLM-рантайм `agent-loop.py`: сторона A (Ai Hub) Agent09–Agent14 на `prompts6/`
+
+`scripts/agent-loop.py` поддерживает оба набора промтов; поведение для legacy Agent01–Agent08
+не изменилось (по умолчанию `--agents` по-прежнему `Agent01,…,Agent08`).
+
+| Агент | Сторона/метка | Роль | `role_key` | Промты |
+|---|---|---|---|---|
+| Agent09 | wolves / «Волки» | вождь племени | `leader` | `prompts6/` |
+| Agent10 | wolves / «Волки» | зодчий/строитель | `builder` | `prompts6/` |
+| Agent11 | wolves / «Волки» | кузнец-оружейник | `smith` | `prompts6/` |
+| Agent12–Agent14 | wolves / «Волки» | воин-разведчик | `warrior` | `prompts6/` |
+| Agent01–Agent08 | прежняя раскладка 4+4 | без изменений | без изменений | `prompts/` |
+
+Порядок загрузки системного промта:
+
+- **Agent01–Agent08 (legacy):** `<prompts-dir>/base.md` (плейсхолдер `{Волки|Вороны}` →
+  метка племени), `<prompts-dir>/roles/<role_key>.md`, `<prompts-dir>/agents/<AgentNN>.md`,
+  бриф (`--brief`, иначе `prompts/agents-brief.md` → `docs/horizon/agents-brief.md`).
+- **Agent09–Agent14 (Ai Hub, `prompts6/`):** `<prompts6-dir>/base6.md` (плейсхолдеров нет,
+  племя «Волки» задано текстом; `replace` оставлен безопасно), `<prompts6-dir>/roles6/<role_key>.md`,
+  `<prompts6-dir>/agents6/<AgentNN>.md`, бриф `docs/horizon/agents-brief.md` (или `--brief`).
+  `--prompts6-dir` / env `AW_PROMPTS6_DIR`; также принимается `--prompts-dir`, если в каталоге
+  есть `base6.md`; иначе ищется `<root>/prompts6`, затем `<repo>/prompts6`. Отсутствие файлов
+  промтов у выбранных Agent09–14 — ошибка запуска (exit 2), у legacy — предупреждение в stderr.
+
+Пути/имена (работают для двузначных `09…14` без изменений формул):
+
+- сокет: `<socket-dir>/agent{NN}.sock` → `agent09.sock` … `agent14.sock` (нижний регистр);
+- pi-проект и MCP-конфиг: `<root>/pi/agent09-proj/.pi/mcp.json` … `agent14-proj`;
+  имя MCP-сервера `horizon_agent09`…`horizon_agent14`, команда
+  `<ctl> --socket <sock> mcp`, pi получает только `ALLOWED_TOOLS`;
+- сессии: `<state-dir>/pi-sessions/AgentNN`, логи: `<state-dir>/agent-logs/AgentNN.log`;
+- фаза и кровати читаются из `<state-dir>/agents-status.json` (нет файла/полей — `peace`,
+  кровати «не заданы»).
+
+Аргументы/env для второго процесса (сторона A) на общем хосте:
+
+| Аргумент | env / значение по умолчанию |
+|---|---|
+| `--root` | `AW_ROOT`, иначе корень репо; наши `pi/agentNN-proj` и `<root>/secrets/…` |
+| `--state-dir` | `AW_STATE_DIR`, иначе `<root>/state`; наш `agents-status.json`, сессии, логи |
+| `--socket-dir` | `AW_SOCKET_DIR`, иначе `<root>/tmp/aw-run/run`; **общий** каталог сокетов клиентов |
+| `--ctl` | `<root>/tmp/horizon-bin/client/horizon-ctl` (при отдельном `--root` указать общий бинарь) |
+| `--prompts-dir` | `AW_PROMPTS_DIR`, иначе `<root>/prompts` (legacy Agent01–08) |
+| `--prompts6-dir` | `AW_PROMPTS6_DIR`, иначе см. выше (`prompts6/` для Agent09–14) |
+| `--brief` | авто: `docs/horizon/agents-brief.md` (Agent09–14) / `prompts/agents-brief.md` (legacy) |
+| `--pi` | `~/.bun/bin/pi` (или свой путь к pi) |
+| `--agents` | `Agent01,…,Agent08`; для стороны A: `Agent09,Agent10,Agent11,Agent12,Agent13,Agent14` |
+| `--api-key` | можно повторять/через запятую; ключи добавляются к `AW_COMMANDCODE_KEYS` |
+| ключи | `AW_COMMANDCODE_KEYS` (список через запятую/пробел), `AW_KEYS_FILE`, `<root>/secrets/commandcode_keys` (первый найденный файл), fallback `~/.pi/agent/auth.json` |
+| прочее | `--provider`/`AW_PROVIDER`, `--model`/`AW_MODEL`, `--thinking`/`AW_THINKING`, `--interval`/`AW_INTERVAL`, `--turn-timeout`/`AW_TURN_TIMEOUT`, `--session-reset-every`/`AW_SESSION_RESET_EVERY`, `--turns`, `--once` |
+
+Пример запуска стороны A (плейсхолдеры в `<…>`, без абсолютных личных путей; на Windows
+`python3` → `py -3`):
+
+```sh
+cd <REPO>
+AW_COMMANDCODE_KEYS="<KEY1>,<KEY2>" \
+python3 scripts/agent-loop.py \
+  --root "<AW_ROOT>" \
+  --state-dir "<AW_STATE_DIR>" \
+  --socket-dir "<SHARED_RUN_DIR>/run" \
+  --ctl "<SHARED_BIN_DIR>/horizon-ctl" \
+  --prompts6-dir "<REPO>/prompts6" \
+  --brief "<REPO>/docs/horizon/agents-brief.md" \
+  --agents Agent09,Agent10,Agent11,Agent12,Agent13,Agent14 \
+  --pi "<PI_BIN>" \
+  --thinking low --model deepseek/deepseek-v4.1-flash \
+  --interval 20 --turn-timeout 120
+```
+
+Ключ можно передать и без env: `AW_KEYS_FILE=<PATH_TO_KEYS_FILE>`, файлом
+`<AW_ROOT>/secrets/commandcode_keys` (по ключу в строке, `#` — комментарий; не коммитить) или
+`--api-key "<KEY1>" --api-key "<KEY2>"` (видны в списке процессов — env/файл предпочтительнее).
+Ключи не логируются: stdout/stderr и логи редакции `redact()`.
+
+Сокеты и клиенты (что должно быть на хосте до старта рантайма):
+
+- `agent-loop.py` **не запускает** headless-клиентов — он только подключает pi к уже
+  существующим control-сокетам `<SHARED_RUN_DIR>/run/agentNN.sock`;
+- хостовые клиенты стороны A (Agent09–Agent14) должны быть запущены с общим `RUN_DIR`
+  (например, `RUN_DIR="<SHARED_RUN_DIR>" AGENTS="Agent09 Agent10 Agent11 Agent12 Agent13 Agent14" ./scripts/agents.sh start`);
+  у `agents.sh`/`mcp-configs.sh` дефолт `AGENTS` по-прежнему 8 старых ников — для 12 клиентов
+  задавайте `AGENTS` явно (Agent01–Agent06 стороны B + Agent09–Agent14 стороны A);
+- клиенты Agent01–Agent06 (сторона B) используют свои сокеты `agent01.sock`…`agent06.sock` и
+  свой рантайм/root/state/ключи; наш процесс с `--agents Agent09,…,Agent14` их сокеты,
+  `pi/agentNN-proj` и state-файлы не трогает;
+- проверка сокета до запуска: `horizon-ctl --socket "<SHARED_RUN_DIR>/run/agent09.sock" --json state`;
+- наш `<AW_STATE_DIR>/agents-status.json` должен получать/зеркалировать статус режиссёра
+  (`phase`, `bed_pos.wolves`/`bed_pos.ravens`), иначе агенты увидят `peace` и «не заданы»;
+- стартовый stagger и ротация ключей считаются по позиции агента в списке `--agents`
+  (для дефолтного `Agent01..Agent08` формулы прежние: 0…28 с и индексы 0…7).
+
+Самопроверка (без запуска клиентов/LLM и без чтения ключей):
+
+```sh
+python3 -m py_compile scripts/agent-loop.py
+python3 scripts/agent-loop.py --self-test   # маппинг 09–14/01–08, файлы prompts6/prompts, сборка промта, пути сокетов/pi
+python3 scripts/agent-loop.py --help
+```
+
+Ограничения: на живом хосте связка pi + сокеты Agent09–Agent14 и второй процесс пока не
+проверялись (self-test проверяет только маппинг, файлы, шаблоны и генерацию путей);
+раскладка 6×6 в моде/режиссёре (`Agent09–14` Волки, `Agent01–06` Вороны) отдельна от legacy
+маппинга `agent-loop.py` для Agent01–08; промты стороны B — на стороне B.
+
 ## Нагрузочный замер (критерии приёмки)
 
 8 клиентов idle, затем под движением (`goto` по кругу/копание) 60–120 с:

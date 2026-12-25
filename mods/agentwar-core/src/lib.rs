@@ -172,10 +172,12 @@ fn is_air(id: &str) -> bool {
     )
 }
 
+/// Племена 6+6: Волки (0) — Agent09–Agent14, Вороны (1) — Agent01–Agent06.
+/// Agent07/Agent08 вне состава 6+6 → None: friendly-fire/killer/damage их игнорируют.
 fn tribe_of_agent(name: &str) -> Option<u8> {
     match name {
-        "Agent01" | "Agent02" | "Agent03" | "Agent04" => Some(0),
-        "Agent05" | "Agent06" | "Agent07" | "Agent08" => Some(1),
+        "Agent09" | "Agent10" | "Agent11" | "Agent12" | "Agent13" | "Agent14" => Some(0),
+        "Agent01" | "Agent02" | "Agent03" | "Agent04" | "Agent05" | "Agent06" => Some(1),
         _ => None,
     }
 }
@@ -1022,6 +1024,23 @@ mod tests {
             record_action(uuid, RuleAction::Fire, now + offset);
         }
         assert!(over_limit(uuid, RuleAction::Fire, now + 20));
+    }
+
+    #[test]
+    fn tribe_mapping_is_6v6_and_excludes_07_08() {
+        for name in [
+            "Agent09", "Agent10", "Agent11", "Agent12", "Agent13", "Agent14",
+        ] {
+            assert_eq!(tribe_of_agent(name), Some(0), "{name}");
+        }
+        for name in [
+            "Agent01", "Agent02", "Agent03", "Agent04", "Agent05", "Agent06",
+        ] {
+            assert_eq!(tribe_of_agent(name), Some(1), "{name}");
+        }
+        for name in ["Agent07", "Agent08", "Agent00", "Agent15", "Zombie", ""] {
+            assert_eq!(tribe_of_agent(name), None, "{name}");
+        }
     }
 
     #[test]

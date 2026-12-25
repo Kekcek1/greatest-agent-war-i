@@ -76,3 +76,117 @@ horizon-ctl --socket "$RUN_DIR/run/agent01.sock" --json state
 
 8 клиентов idle, затем под движением (`goto` по кругу/копание) 60–120 с:
 TPS ≥ 19.5, MSPT < 40 мс, суммарная RAM ≤ 8 ГБ. Результаты — в журнал PoC.
+
+## Макросы для агентов и A/B-замер (`agent-macros.py`, `ab-metrics.py`)
+
+### `scripts/agent-macros.py` — MCP-прокси с макросами
+
+Лёгкий stdio MCP-прокси перед per-agent `horizon-ctl --socket <sock> mcp`:
+
+```text
+pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agentNN.sock> [--allow-macros]
+                 --stdio--> <horizon-ctl> --socket <agentNN.sock> mcp
+```
+
+- Прокси пересылает JSON-RPC (`initialize`, `tools/list`, `tools/call`, `ping`, уведомления),
+  в `tools/list` оставляет **только** `ALLOWED_TOOLS` из `scripts/agent-loop.py` (точная копия
+  списка в прокси; при изменении править оба места — self-test сверяет равенство) и отклоняет
+  любой другой инструмент ошибкой `-32602 Unknown tool ...` (до дочернего сервера не доходит).
+- Без `--allow-macros` макросы скрыты из `tools/list` и не вызываются: это «прямой» режим
+  для arm 1 (можно использовать как фильтр вместо прямого `horizon-ctl mcp` или просто не
+  менять `mcp.json`).
+- С `--allow-macros` добавляются три инструмента (имена без префикса `mcp__`, как у остальных
+  тулов прокси):
+  - `macro_chop_tree {count?: int=4 (1..16), log_type?: str, radius?: int=32 (1..64)}` —
+    сама ищет ближайшее бревно (`find_block`; при отсутствии `log_type` перебирает
+    `oak_log`/`birch_log`/…/`pale_oak_log`), идёт `goto --near 2.2`, `look_at`, `break`,
+    `collect`, повторяет; возвращает JSON `{ok, logs_collected, items, attempts,
+    stopped_reason, errors, warnings, tool_calls, duration_s}`. Использует только
+    allowlist-инструменты (`state`/`respawn` при смерти, `inventory`, `find_block`, `goto`,
+    `look_at`, `break`, `collect`).
+  - `macro_craft {item: str, count?: int=1 (1..64)}` — шлёт `chat "!craft <item> <count>"` и
+    ждёт системный ответ `[craft] ...`: сначала через `events` (курсор `last`/`since`, новый
+    chat-event `[craft]`), с откатом на `messages`, если `events` недоступен; возвращает
+    `{ok, reply, crafted?, error?}`. `tnt`, `end_crystal`, `tnt_minecart` отклоняются локально
+    и на сервере.
+  - `macro_make_basic_tools {include_axe?: bool=true, include_sword?: bool=true}` — по
+    `inventory.counts` пропускает уже имеющееся, затем по порядку `!craft crafting_table 1`,
+    `wooden_pickaxe`, `wooden_axe`, `wooden_sword`; на первой ошибке останавливается и
+    помечает оставшиеся `skipped`. **Верстак не ставит**: для 3×3-рецептов его нужно заранее
+    поставить в радиусе 4 блоков (иначе ответ `need a crafting table within 4 blocks ...`).
+- Лимиты: общий бюджет макроса `--macro-budget` (по умолчанию 75 с), ожидание ответа крафта
+  `--craft-wait` (6 с), таймаут пересылаемого вызова `--timeout` (90 с). Дочерний процесс
+  запускается только через argv (`ctl`, `--socket`, `sock`, `mcp`), без shell; на EOF/выходе
+  stdin закрывается и процесс завершается (wait → terminate → kill).
+- Отладка без MCP-клиента:
+  `python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <sock> --json '{"macro":"macro_craft","arguments":{"item":"stick","count":2}}'`
+  (код возврата 0 при `ok`, 1 при ошибке макроса, 2 при неверном JSON/макросе).
+
+### Включение arm 2 в `agent-loop`
+
+Сейчас `agent-loop.py` сам пишет `pi/agentNN-proj/.pi/mcp.json` с прямым запуском
+`horizon-ctl ... mcp` и передаёт pi `--tools mcp__horizon_agentNN__<tool>` только для
+`ALLOWED_TOOLS`. Для arm 2 на стороне оператора/рантайма нужно:
+
+1. В `mcp.json` агента указать прокси (имя сервера оставить `horizon_agentNN`):
+   ```json
+   {
+     "mcpServers": {
+       "horizon_agent01": {
+         "command": "python3",
+         "args": ["<abs>/scripts/agent-macros.py", "--ctl", "<abs>/horizon-ctl",
+                  "--socket", "<abs>/run/agent01.sock", "--allow-macros"]
+       }
+     }
+   }
+   ```
+2. В список `--tools` для pi добавить
+   `mcp__horizon_agent01__macro_chop_tree,mcp__horizon_agent01__macro_craft,mcp__horizon_agent01__macro_make_basic_tools`
+   (без этого pi не покажет макросы агенту, даже если прокси их отдаёт).
+3. Arm 1 — без изменений (прямой `horizon-ctl mcp`) или тот же прокси без `--allow-macros`.
+   Старт мира/позиции/провайдер/модель и `--tools` у arm 1 и arm 2 должны совпадать, кроме
+   трёх макросов.
+
+### `scripts/ab-metrics.py` — метрики по логам `state/agent-logs/AgentNN.log`
+
+```sh
+python3 scripts/ab-metrics.py state/ab/arm1 state/ab/arm2 [--json] [--details]
+```
+
+Аргументы — файлы логов или каталоги с `*.log`; каждый аргумент = одна «рука» (arm), внутри
+каталога логи агрегируются. Текстовый вывод даёт блоки по рукам и сравнительную таблицу;
+`--json` — структурированный результат (`arms -> metrics + agents`), `--details` добавляет
+per-turn список в JSON.
+
+Что считается по формату `agent-loop.py` (шапка `[HH:MM:SS] AgentNN rc=… …s` / `TIMEOUT` /
+`ERROR`, затем stdout до 2000 символов и `stderr: …`):
+
+- ходы, `ok`/`rc_failed`/`timeout`/`error`, длительности (у `TIMEOUT` — значение таймаута;
+  у `ERROR` длительности нет), `avg`/`max`;
+- `active_turn_s` = сумма длительностей ходов (LLM + ожидание MCP вместе),
+  `idle_gap_s` = паузы между ходами (по `end - duration` и меткам времени, с переходом через
+  полночь), `wall_span_s` = самый длинный интервал среди логов руки, `turns/min`;
+- `tool_calls` — только явные маркеры `mcp__<server>__<tool>` в stdout (если pi их не печатает,
+  будет 0 — это не значит, что вызовов не было);
+- `logs_collected` — из JSON-сводок `logs_collected` или `items` с ключами `*_log`/`*_stem`
+  в stdout; `crafted_items` — из строк `[craft] crafted Nx item` в stdout;
+- `tokens`/`cost_usd` — только если в stdout есть JSON `usage`/`total_tokens`/`cost*`
+  (или строка `tokens: N`); в штатном `agent-loop` их нет → `null`.
+
+Ограничения: в логе `agent-loop` нет отметок времени на отдельных tool-call и нет
+токенов/стоимости; разделить внутри хода «время LLM» и «время MCP» по такому логу нельзя.
+Для точного замера MCP-времени/токенов нужен отдельный источник (JSON-режим pi или
+инструментирование на стороне рантайма/сервера), это не входит в текущие скрипты.
+
+### План A/B-теста (arm 1 vs arm 2)
+
+- Одинаковый старт для обеих рук: тот же мир/сид, стартовые позиции, промты, модель/провайдер
+  (низкий/без reasoning), лимит ходов; камера PoC — отдельно и не влияет на замер.
+- По 2 повтора на руку, каждый 20–30 минут; логи каждой руки складывать в отдельные каталоги
+  (`state/ab/arm1-r1/`, `arm2-r1/`, …) или запускать сразу с `state/agent-logs`.
+- Сравнивать: `turns`, `active_turn_s`, `avg_turn_s`, `idle_gap_s`, `tool_calls` (если видны),
+  `logs_collected`, `crafted_items`, `timeouts`/`errors`; при наличии — `tokens`/`cost_usd`.
+- Проверка скриптов на стенде без сервера (фейковый `horizon-ctl` как `.py`, реальные
+  сабпроцессы stdio MCP):
+  `python3 scripts/agent-macros.py --self-test` и `python3 scripts/ab-metrics.py --self-test`.
+  (Путь `*.py` в `--ctl` запускается через `sys.executable`, обычный `horizon-ctl` — напрямую.)

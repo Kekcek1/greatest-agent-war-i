@@ -4,7 +4,7 @@ MVP-режиссёр для проекта «Величайшая война а�
 
 ## Что делает MVP
 
-- Опрашивает 8 агентов: `horizon-ctl --socket <sock> state` (без `--json`), обновляет heartbeat/status/health.
+- Опрашивает 12 агентов (6+6: Волки — `Agent09`–`Agent14`, Вороны — `Agent01`–`Agent06`; `Agent07`/`Agent08` вне состава 6+6 и игнорируются): `horizon-ctl --socket <sock> state` (без `--json`), обновляет heartbeat/status/health. Раскладка команд 6+6 используется и для подсчёта килов/урона/побед по кровати; имена вне 6+6 в `AW_AGENTS` пропускаются.
 - Пишет атомарно `agents-status.json` для хилого каждые `AW_TICK_MS` (по умолчанию 2 с).
 - Считает фазу: `peace` → `war` → `ended` по расписанию (`AW_MATCH_START` + `AW_PEACE_HOURS`=72 + `AW_WAR_HOURS`=24) **или** фиксированную `AW_PHASE`, если `AW_MATCH_START` не задан.
 - **PvP-флаг (v0.4.7):** при смене фазы режиссёр отправляет консолью `gamerule pvp false` (peace/ended) или `gamerule pvp true` (war); отключается `AW_SET_PVP=0`.
@@ -51,7 +51,7 @@ AW_PHASE=peace \
 | `AW_STATE_DIR` | `$HOME/aw/state` | каталог состояния |
 | `AW_STATUS_FILE` | `<state>/agents-status.json` | статус для хилого |
 | `AW_REFEREE_FILE` | `<state>/referee.jsonl` | события режиссёра |
-| `AW_AGENTS` | `Agent01…Agent08` | список агентов через пробел/запятую |
+| `AW_AGENTS` | `Agent09…Agent14, Agent01…Agent06` (12) | список агентов через пробел/запятую; имена вне 6+6 игнорируются |
 | `AW_TICK_MS` | `2000` | период опроса |
 | `AW_MATCH_START` | — | unix-время старта матча (сек); если задано — фазы по таймеру |
 | `AW_PEACE_HOURS` | `72` | длительность «Зари» |
@@ -77,7 +77,7 @@ AW_PHASE=peace \
   },
   "server": { "ok": true },
   "agents": [
-    { "name": "Agent01", "team": "wolves", "alive": true, "status": "playing", "health": 20.0, "lastHeartbeat": 1798137998000 }
+    { "name": "Agent09", "team": "wolves", "alive": true, "status": "playing", "health": 20.0, "lastHeartbeat": 1798137998000 }
   ]
 }
 ```

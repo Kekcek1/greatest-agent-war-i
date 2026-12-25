@@ -15,11 +15,12 @@ impl Team {
     }
 }
 
-/// Стартовые племена: Волки — Agent01–Agent04, Вороны — Agent05–Agent08.
+/// Стартовые племена 6+6: Волки — Agent09–Agent14, Вороны — Agent01–Agent06.
+/// Agent07/Agent08 вне состава 6+6 и получают `None`.
 pub fn team_for_agent(name: &str) -> Option<Team> {
     match name {
-        "Agent01" | "Agent02" | "Agent03" | "Agent04" => Some(Team::Wolves),
-        "Agent05" | "Agent06" | "Agent07" | "Agent08" => Some(Team::Ravens),
+        "Agent09" | "Agent10" | "Agent11" | "Agent12" | "Agent13" | "Agent14" => Some(Team::Wolves),
+        "Agent01" | "Agent02" | "Agent03" | "Agent04" | "Agent05" | "Agent06" => Some(Team::Ravens),
         _ => None,
     }
 }
@@ -129,12 +130,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn teams_are_two_tribes_of_four() {
-        assert_eq!(team_for_agent("Agent01"), Some(Team::Wolves));
-        assert_eq!(team_for_agent("Agent04"), Some(Team::Wolves));
-        assert_eq!(team_for_agent("Agent05"), Some(Team::Ravens));
-        assert_eq!(team_for_agent("Agent08"), Some(Team::Ravens));
-        assert_eq!(team_for_agent("Agent99"), None);
+    fn teams_are_two_tribes_of_six_and_exclude_07_08() {
+        for name in [
+            "Agent09", "Agent10", "Agent11", "Agent12", "Agent13", "Agent14",
+        ] {
+            assert_eq!(team_for_agent(name), Some(Team::Wolves), "{name}");
+        }
+        for name in [
+            "Agent01", "Agent02", "Agent03", "Agent04", "Agent05", "Agent06",
+        ] {
+            assert_eq!(team_for_agent(name), Some(Team::Ravens), "{name}");
+        }
+        for name in [
+            "Agent07", "Agent08", "Agent00", "Agent15", "Agent99", "Zombie",
+        ] {
+            assert_eq!(team_for_agent(name), None, "{name}");
+        }
     }
 
     #[test]

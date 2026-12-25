@@ -214,6 +214,7 @@ def run_turn(name: str, cfg: dict, args, system_prompt: str, prompt: str, api_ke
         "--tools", tools,
         "--provider", cfg["provider"],
         "--model", cfg["model"],
+        "--thinking", args.thinking,
         "--session-dir", str(session_dir),
         "--session-id", name,
         "--system-prompt", system_prompt,
@@ -354,6 +355,7 @@ def main() -> int:
     parser.add_argument("--pi", default=str(Path.home() / ".bun/bin/pi"))
     parser.add_argument("--provider", default=os.environ.get("AW_PROVIDER", "commandcode"))
     parser.add_argument("--model", default=os.environ.get("AW_MODEL", "deepseek/deepseek-v4.1-flash"))
+    parser.add_argument("--thinking", default=os.environ.get("AW_THINKING", "low"))
     parser.add_argument("--agents", default=",".join(AGENTS))
     parser.add_argument("--turns", type=int, default=0, help="0 = бесконечно")
     parser.add_argument("--interval", type=float, default=float(os.environ.get("AW_INTERVAL", "20")))

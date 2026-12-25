@@ -11,11 +11,14 @@
 ## Минимум инструментов
 
 - **Осмотреться:** `state`, `inventory`, `entities [RADIUS] [TYPE]`, `find_block BLOCK [RADIUS]`, `block X Y Z`,
-  `looking_at`, `messages [N]`, `events [--since SEQ]`, `screen`/`ui`.
+  `looking_at`, `messages [N]`, `events [--since SEQ]`.
 - **Двигаться и делать:** `goto X Y Z [--near R] [--sprint]`, `look_at …`, `break X Y Z`, `place X Y Z [--item ITEM]`,
-  `interact X Y Z`, `use_item [--hold S]`, `select SLOT|ITEM`, `attack`/`hunt ID`, `collect [RADIUS]`, `drop`, `respawn`, `stop`.
-- **Крафт и экраны:** `open_inventory` (сетка 2×2 — слоты 100–103, результат 200), `click_slot SLOT [right] [shift]`
-  (0–8 хотбар, 9–35 инвентарь, 300+ контейнеры), `close`, `ui` → `click ID` / `click_button`.
+  `interact X Y Z` (не по верстаку/сундукам-крафту!), `use_item [--hold S]`, `select SLOT|ITEM`, `attack`/`hunt ID`,
+  `collect [RADIUS]`, `drop`, `respawn`, `stop`.
+- **Крафт (headless):** UI-крафт недоступен (`open_inventory`/`click_slot`/`ui` не работают: «no renderer yet») —
+  крафти через `chat "!craft <item> [count]"` (2×2 где угодно, 3×3 — верстак в радиусе 4 блоков; ингредиенты
+  списываются; ответ `[craft] ...` приходит системным сообщением). `interact` по верстаку/инвентарю может открыть
+  UI и подвесить агента — не используй; если экран всё же открылся — `close` (если доступен) или `stop`.
 - **Общение и ожидание:** `chat TEXT` (публично, видят все), `wait_for …`, `wait TICKS`.
 
 ## Цикл
@@ -26,7 +29,7 @@
 4. Периодически читай `messages`/`events`: чат, объявления режиссёра, урон.
 
 Типовые цепочки: добыть — `find_block birch_log` → `goto X Y Z --near 2` → `break X Y Z` → `collect`;
-крафт — `open_inventory` → `click_slot …` → `click_slot 200 shift` → `close`; бой — `entities 16 zombie` →
+крафт — `chat "!craft oak_planks"` → `messages` (ответ `[craft] ...`); бой — `entities 16 zombie` →
 `look_at_entity ID` → `hunt ID`; поесть — `select` еду → `use_item --hold 1.7`.
 
 Экономь вызовы: `wait`/`wait_for` вместо частого опроса; `goto` сам прокладывает путь; `stop` отменяет

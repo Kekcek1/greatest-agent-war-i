@@ -15,6 +15,16 @@
 
 Инструменты агент получает от своего per-agent MCP (`horizon`). Секреты/ключи/endpoint — только в env/secrets, в промты не попадают.
 
+## Загрузка в рантайм (кратко)
+
+`scripts/agent-loop.py` для Agent09–Agent14 (сторона A, «Волки») берёт `prompts6/base6.md` →
+`prompts6/roles6/<leader|builder|smith|warrior>.md` → `prompts6/agents6/AgentNN.md` →
+`docs/horizon/agents-brief.md`; сокеты `agent09.sock`…`agent14.sock` (общий `--socket-dir`),
+свои `--root`/`--state-dir`/ключи. Запуск:
+`python3 scripts/agent-loop.py --agents Agent09,Agent10,Agent11,Agent12,Agent13,Agent14 --prompts6-dir <REPO>/prompts6 --root <AW_ROOT> --state-dir <AW_STATE_DIR> --socket-dir <SHARED_RUN_DIR>/run --ctl <SHARED_BIN_DIR>/horizon-ctl`
+(подробнее — `scripts/README.md`, раздел «LLM-рантайм agent-loop.py: сторона A (Ai Hub)…»).
+Промты для стороны B (Вороны) в этом каталоге не лежат — их ведёт сторона B.
+
 ## Схема 6×6 (12 агентов)
 
 | Племя (сторона) | Вождь | Зодчий | Кузнец-оружейник | Воины-разведчики | Всего |

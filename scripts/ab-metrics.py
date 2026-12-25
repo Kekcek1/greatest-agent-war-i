@@ -19,15 +19,23 @@
 Внутри хода LLM и время MCP не разделяются (нет per-tool отметок).
 
 Использование:
-    python scripts/ab-metrics.py <logfile|dir> [<logfile|dir> ...] [--json] [--details]
+    python scripts/ab-metrics.py <logfile|dir> [<logfile|dir> ...] \
+        [--trace <AgentNN-tools.jsonl> ...] [--json] [--details]
     python scripts/ab-metrics.py --self-test
+
+Трасса (agent-macros.py --trace-file) даёт фактические tool_calls/тайминги; связка с логом
+приблизительная: ts переводится в локальное время суток и пересекается с окнами ходов
+[конец-длительность, конец] (часовой пояс отчёта = часовой пояс агентов). llm_gap_s —
+оценка «LLM + оверхед» = длительность хода минус tool-time внутри хода.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,6 +143,65 @@ class FileReport:
     path: Path
     turns: list[Turn]
     wall_span_s: float
+
+
+@dataclass
+class TraceEntry:
+    ts_ms: int
+    tool: str
+    ms: float
+    ok: bool
+    agent: Optional[str]
+
+
+def parse_trace_file(path: Path) -> tuple[list[TraceEntry], int]:
+    """Прочитать JSONL-трассу agent-macros; вернуть (записи, число битых строк)."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    entries: list[TraceEntry] = []
+    bad = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if not isinstance(obj, dict):
+            bad += 1
+            continue
+        ts = obj.get("ts")
+        tool = obj.get("tool")
+        ms = obj.get("ms")
+        ok = obj.get("ok")
+        agent = obj.get("agent")
+        if (not _is_num(ts) or not isinstance(tool, str) or not tool
+                or not _is_num(ms) or ms < 0 or not isinstance(ok, bool)):
+            bad += 1
+            continue
+        agent_value = agent.strip() if isinstance(agent, str) and agent.strip() else None
+        entries.append(TraceEntry(ts_ms=int(ts), tool=tool, ms=float(ms), ok=ok, agent=agent_value))
+    return entries, bad
+
+
+def _trace_time_of_day(ts_ms: int) -> float:
+    """Локальное время суток момента ts (как time.strftime('%H:%M:%S') в agent-loop)."""
+    seconds = ts_ms / 1000.0
+    lt = time.localtime(seconds)
+    return lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec + (seconds - math.floor(seconds))
+
+
+def trace_overlap_s(turn: Turn, entry: TraceEntry) -> float:
+    """Пересечение интервала tool-вызова [ts-ms, ts] с окном хода (в секундах)."""
+    if entry.agent and turn.agent and entry.agent != turn.agent:
+        return 0.0
+    end_tod = _trace_time_of_day(entry.ts_ms)
+    # Сдвигаем время суток трассы к окну хода на целые сутки (переход через полночь).
+    days = round((turn.end_abs - end_tod) / 86400.0)
+    end = end_tod + days * 86400.0
+    start = end - entry.ms / 1000.0
+    return max(0.0, min(turn.end_abs, end) - max(turn.start_abs, start))
 
 
 def _analyze_body(turn: Turn) -> None:
@@ -284,7 +351,9 @@ def parse_log_file(path: Path) -> FileReport:
     return parse_log_text(text, path)
 
 
-def summarize_turns(turns: list[Turn], wall_span_s: float) -> dict[str, Any]:
+def summarize_turns(turns: list[Turn], wall_span_s: float, *,
+                    trace_entries: Optional[list[TraceEntry]] = None,
+                    trace_files: int = 0) -> dict[str, Any]:
     total = len(turns)
     ok = sum(1 for t in turns if t.status == "ok")
     rc_failed = sum(1 for t in turns if t.status == "failed_rc")
@@ -296,10 +365,10 @@ def summarize_turns(turns: list[Turn], wall_span_s: float) -> dict[str, Any]:
     longest = max(durations) if durations else None
     idle = sum(t.gap_before_s for t in turns)
 
-    tools: dict[str, int] = {}
+    marker_tools: dict[str, int] = {}
     for t in turns:
         for name, count in t.tool_counts.items():
-            tools[name] = tools.get(name, 0) + count
+            marker_tools[name] = marker_tools.get(name, 0) + count
     crafted: dict[str, int] = {}
     for t in turns:
         for item, amount in t.crafted.items():
@@ -312,6 +381,39 @@ def summarize_turns(turns: list[Turn], wall_span_s: float) -> dict[str, Any]:
             tokens = (tokens or 0) + t.tokens
         if t.cost_usd is not None:
             cost = (cost or 0.0) + t.cost_usd
+
+    entries = list(trace_entries or [])
+    has_trace = trace_files > 0
+    if has_trace:
+        tools: dict[str, int] = {}
+        for entry in entries:
+            tools[entry.tool] = tools.get(entry.tool, 0) + 1
+        tool_calls = len(entries)
+        tool_time_s: Optional[float] = sum(entry.ms for entry in entries) / 1000.0
+        avg_tool_ms: Optional[float] = (sum(entry.ms for entry in entries) / len(entries)) if entries else None
+        max_tool_ms: Optional[float] = max((entry.ms for entry in entries), default=None)
+        tool_calls_failed: Optional[int] = sum(1 for entry in entries if not entry.ok)
+        in_turns = 0.0
+        llm_gap = 0.0
+        for turn in turns:
+            if turn.duration_s is None:
+                continue
+            overlap = min(turn.duration_s, sum(trace_overlap_s(turn, entry) for entry in entries))
+            in_turns += overlap
+            llm_gap += max(0.0, turn.duration_s - overlap)
+        source = "trace"
+        marker_total = sum(marker_tools.values())
+    else:
+        tools = marker_tools
+        tool_calls = sum(marker_tools.values())
+        marker_total = tool_calls
+        tool_time_s = None
+        avg_tool_ms = None
+        max_tool_ms = None
+        tool_calls_failed = None
+        in_turns = None
+        llm_gap = None
+        source = "stdout_markers" if tool_calls else "none"
 
     return {
         "turns": total,
@@ -326,8 +428,17 @@ def summarize_turns(turns: list[Turn], wall_span_s: float) -> dict[str, Any]:
         "idle_gap_s": round(idle, 2),
         "wall_span_s": round(wall_span_s, 2),
         "turns_per_min": round(total / (wall_span_s / 60.0), 2) if wall_span_s > 0 else None,
-        "tool_calls": sum(tools.values()),
+        "trace_files": trace_files,
+        "tool_calls_source": source,
+        "tool_calls": tool_calls,
         "tool_counts": dict(sorted(tools.items())),
+        "tool_calls_failed": tool_calls_failed,
+        "tool_time_s": round(tool_time_s, 2) if tool_time_s is not None else None,
+        "avg_tool_ms": round(avg_tool_ms, 1) if avg_tool_ms is not None else None,
+        "max_tool_ms": round(max_tool_ms, 1) if max_tool_ms is not None else None,
+        "tool_time_in_turns_s": round(in_turns, 2) if in_turns is not None else None,
+        "llm_gap_s": round(llm_gap, 2) if llm_gap is not None else None,
+        "visible_marker_tool_calls": marker_total,
         "logs_collected": sum(t.logs_collected for t in turns),
         "crafted_items": dict(sorted(crafted.items())),
         "tokens": tokens,
@@ -335,22 +446,46 @@ def summarize_turns(turns: list[Turn], wall_span_s: float) -> dict[str, Any]:
     }
 
 
-def summarize_file(report: FileReport) -> dict[str, Any]:
-    return summarize_turns(report.turns, report.wall_span_s)
+def summarize_file(report: FileReport, trace_entries: Optional[list[TraceEntry]] = None,
+                   trace_files: int = 0) -> dict[str, Any]:
+    return summarize_turns(report.turns, report.wall_span_s,
+                           trace_entries=trace_entries, trace_files=trace_files)
 
 
-def summarize_arm(reports: list[FileReport], details: bool = False) -> dict[str, Any]:
+def _entries_for_report(report: FileReport, entries: list[TraceEntry]) -> list[TraceEntry]:
+    agents = {t.agent for t in report.turns}
+    matched: list[TraceEntry] = []
+    for entry in entries:
+        if entry.agent is not None:
+            if entry.agent in agents:
+                matched.append(entry)
+        elif any(trace_overlap_s(t, entry) > 0 for t in report.turns):
+            matched.append(entry)
+    return matched
+
+
+def summarize_arm(reports: list[FileReport], details: bool = False, *,
+                  trace_entries: Optional[list[TraceEntry]] = None,
+                  trace_files: int = 0) -> dict[str, Any]:
     all_turns: list[Turn] = []
     for report in reports:
         all_turns.extend(report.turns)
     wall = max((r.wall_span_s for r in reports), default=0.0)
-    metrics = summarize_turns(all_turns, wall)
+    entries = list(trace_entries or [])
+    metrics = summarize_turns(all_turns, wall, trace_entries=entries, trace_files=trace_files)
     out: dict[str, Any] = dict(metrics)
     out["files"] = len(reports)
-    out["agents"] = {r.path.name: summarize_file(r) for r in reports}
+    agents_out: dict[str, Any] = {}
+    for report in reports:
+        # Для per-agent разреза используем трассу только этого агента (по agent или окну времени).
+        file_trace = _entries_for_report(report, entries) if trace_files else []
+        file_has_trace = 1 if trace_files and file_trace else 0
+        agents_out[report.path.name] = summarize_file(report, file_trace, file_has_trace)
+    out["agents"] = agents_out
     if details:
-        out["turns_detail"] = [
-            {
+        details_list = []
+        for t in all_turns:
+            item: dict[str, Any] = {
                 "agent": t.agent,
                 "status": t.status,
                 "rc": t.rc,
@@ -361,13 +496,30 @@ def summarize_arm(reports: list[FileReport], details: bool = False) -> dict[str,
                 "crafted": t.crafted,
                 "tokens": t.tokens,
             }
-            for t in all_turns
-        ]
+            if trace_files:
+                if t.duration_s is not None:
+                    overlap = min(t.duration_s, sum(trace_overlap_s(t, e) for e in entries))
+                    item["tool_time_s"] = round(overlap, 2)
+                    item["llm_gap_s"] = round(max(0.0, t.duration_s - overlap), 2)
+                else:
+                    item["tool_time_s"] = None
+                    item["llm_gap_s"] = None
+                item["tool_calls"] = sum(1 for e in entries if trace_overlap_s(t, e) > 0)
+            details_list.append(item)
+        out["turns_detail"] = details_list
     return out
 
 
-def expand_inputs(paths: list[str]) -> list[tuple[str, list[Path]]]:
-    arms: list[tuple[str, list[Path]]] = []
+@dataclass
+class ArmInput:
+    label: str
+    files: list[Path]
+    roots: list[Path]  # resolved каталоги для привязки --trace и авто-поиска
+    dirs: list[Path]   # только входные каталоги (авто-поиск *-tools.jsonl)
+
+
+def expand_inputs(paths: list[str]) -> list[ArmInput]:
+    arms: list[ArmInput] = []
     used: dict[str, int] = {}
     for raw in paths:
         path = Path(raw)
@@ -376,9 +528,13 @@ def expand_inputs(paths: list[str]) -> list[tuple[str, list[Path]]]:
             if not files:
                 files = sorted(p for p in path.rglob("*.log") if p.is_file())
             label = path.name or str(path)
+            roots = [path.resolve()]
+            dirs = [path.resolve()]
         elif path.is_file():
             files = [path]
             label = path.stem
+            roots = [path.resolve().parent]
+            dirs = []
         else:
             raise FileNotFoundError(f"log path not found: {raw}")
         if not files:
@@ -386,8 +542,32 @@ def expand_inputs(paths: list[str]) -> list[tuple[str, list[Path]]]:
         used[label] = used.get(label, 0) + 1
         if used[label] > 1:
             label = f"{label}-{used[label]}"
-        arms.append((label, files))
+        arms.append(ArmInput(label=label, files=files, roots=roots, dirs=dirs))
     return arms
+
+
+def _expand_trace_paths(trace_paths: list[str]) -> list[Path]:
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for raw in trace_paths:
+        path = Path(raw)
+        candidates: list[Path]
+        if path.is_dir():
+            candidates = sorted(p for p in path.glob("*-tools.jsonl") if p.is_file())
+            if not candidates:
+                candidates = sorted(p for p in path.glob("*.jsonl") if p.is_file())
+            if not candidates:
+                raise FileNotFoundError(f"no trace .jsonl files under: {raw}")
+        elif path.is_file():
+            candidates = [path]
+        else:
+            raise FileNotFoundError(f"trace path not found: {raw}")
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(candidate)
+    return files
 
 
 def _fmt(value: Any, digits: int = 1) -> str:
@@ -411,24 +591,42 @@ def _print_arm_block(name: str, summary: dict[str, Any]) -> None:
           f"(avg {_fmt(summary['avg_turn_s'])}s, max {_fmt(summary['max_turn_s'])}s), "
           f"idle_gaps {_fmt(summary['idle_gap_s'])}s, wall_span {_fmt(summary['wall_span_s'])}s, "
           f"turns/min {_fmt(summary['turns_per_min'], 2)}")
-    print(f"  tool_calls (visible mcp__ markers): {summary['tool_calls']} {summary['tool_counts'] or ''}".rstrip())
+    if summary.get("tool_calls_source") == "trace":
+        failed = summary.get("tool_calls_failed") or 0
+        failed_text = f", failed {failed}" if failed else ""
+        print(f"  tool_calls: {summary['tool_calls']} (trace{summary['trace_files']} file(s){failed_text}), "
+              f"tool_time {_fmt(summary['tool_time_s'])}s "
+              f"(avg {_fmt(summary['avg_tool_ms'])}ms, max {_fmt(summary['max_tool_ms'])}ms), "
+              f"in_turns {_fmt(summary['tool_time_in_turns_s'])}s, "
+              f"llm_gap {_fmt(summary['llm_gap_s'])}s")
+        print(f"  tool_counts: {summary['tool_counts']}")
+    else:
+        print(f"  tool_calls (visible mcp__ markers): {summary['tool_calls']} {summary['tool_counts'] or ''}".rstrip())
+        print("  tool_time: n/a (no --trace / *-tools.jsonl)")
     crafted = summary["crafted_items"]
     print(f"  collected: logs {summary['logs_collected']}"
           f"{', crafted ' + str(crafted) if crafted else ''}")
     cost = f"{summary['cost_usd']:.4f} USD" if summary["cost_usd"] is not None else "n/a"
     print(f"  tokens: {_fmt(summary['tokens'])}  cost: {cost}")
-    print("  note: active_turn includes LLM+MCP; per-tool timestamps and usage are not in agent-loop logs")
+    if summary.get("tool_calls_source") == "trace":
+        print("  note: llm_gap = sum(turn_duration - trace tool time inside turn window); "
+              "approximate clock join, same local timezone assumed")
+    else:
+        print("  note: active_turn includes LLM+MCP; per-tool timestamps and usage are not in agent-loop logs")
 
 
 def _print_table(arms: list[tuple[str, dict[str, Any]]]) -> None:
     headers = ["arm", "turns", "ok", "timeout", "err", "active_s", "avg_s", "max_s",
-               "wall_s", "idle_s", "tools", "logs", "crafted", "tokens"]
+               "wall_s", "idle_s", "tools", "tool_t", "tool_ms", "llm_gap",
+               "logs", "crafted", "tokens"]
     rows = []
     for name, m in arms:
+        avg_ms = m.get("avg_tool_ms")
         rows.append([
             name, str(m["turns"]), str(m["ok_turns"]), str(m["timeouts"]), str(m["errors"]),
             _fmt(m["active_turn_s"]), _fmt(m["avg_turn_s"]), _fmt(m["max_turn_s"]),
             _fmt(m["wall_span_s"]), _fmt(m["idle_gap_s"]), str(m["tool_calls"]),
+            _fmt(m.get("tool_time_s")), _fmt(avg_ms), _fmt(m.get("llm_gap_s")),
             str(m["logs_collected"]), str(sum(m["crafted_items"].values())), _fmt(m["tokens"]),
         ])
     widths = [max(len(headers[i]), *(len(row[i]) for row in rows)) for i in range(len(headers))]
@@ -438,15 +636,90 @@ def _print_table(arms: list[tuple[str, dict[str, Any]]]) -> None:
         print("  ".join(row[i].ljust(widths[i]) for i in range(len(headers))))
 
 
-def build_report(paths: list[str], details: bool = False) -> dict[str, Any]:
+def build_report(paths: list[str], details: bool = False,
+                 trace_paths: Optional[list[str]] = None) -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+    arm_inputs = expand_inputs(paths)
+    explicit_files = _expand_trace_paths(list(trace_paths or []))
+    reports_by_label = {arm.label: [parse_log_file(p) for p in arm.files] for arm in arm_inputs}
+    trace_files_by_label: dict[str, list[Path]] = {arm.label: [] for arm in arm_inputs}
+    external_files_by_label: dict[str, set[Path]] = {arm.label: set() for arm in arm_inputs}
+    entries_by_label: dict[str, list[TraceEntry]] = {arm.label: [] for arm in arm_inputs}
+    malformed_by_label: dict[str, int] = {arm.label: 0 for arm in arm_inputs}
+
+    def add_file(label: str, path: Path) -> None:
+        resolved = path.resolve()
+        if resolved not in [p.resolve() for p in trace_files_by_label[label]]:
+            trace_files_by_label[label].append(path)
+
+    # 1) Автоопределение трасс рядом с логами: <dir>/*-tools.jsonl или <log-stem>-tools.jsonl.
+    for arm in arm_inputs:
+        for directory in arm.dirs:
+            for candidate in sorted(directory.glob("*-tools.jsonl")):
+                if candidate.is_file():
+                    add_file(arm.label, candidate)
+        for log_file in arm.files:
+            sibling = log_file.with_name(log_file.stem + "-tools.jsonl")
+            if sibling.is_file():
+                add_file(arm.label, sibling)
+
+    # 2) Явные --trace: привязываем по каталогу руки; при одной руке — к ней;
+    #    иначе несвязанные записи раскладываем по окнам времени ходов.
+    unattached_files: list[Path] = []
+    for trace_file in explicit_files:
+        resolved = trace_file.resolve()
+        owners = [
+            arm.label for arm in arm_inputs
+            if any(root == resolved or root in resolved.parents for root in arm.roots)
+        ]
+        if owners:
+            add_file(owners[0], trace_file)
+        elif len(arm_inputs) == 1:
+            add_file(arm_inputs[0].label, trace_file)
+        else:
+            unattached_files.append(trace_file)
+
+    for arm in arm_inputs:
+        for trace_file in trace_files_by_label[arm.label]:
+            entries, bad = parse_trace_file(trace_file)
+            entries_by_label[arm.label].extend(entries)
+            malformed_by_label[arm.label] += bad
+
+    unmatched_trace_entries = 0
+    for trace_file in unattached_files:
+        entries, bad = parse_trace_file(trace_file)
+        contributing: set[str] = set()
+        for entry in entries:
+            owner = None
+            for arm in arm_inputs:
+                if any(trace_overlap_s(t, entry) > 0
+                       for report in reports_by_label[arm.label] for t in report.turns):
+                    owner = arm.label
+                    break
+            if owner is not None:
+                entries_by_label[owner].append(entry)
+                contributing.add(owner)
+            else:
+                unmatched_trace_entries += 1
+        for label in contributing:
+            external_files_by_label[label].add(trace_file.resolve())
+            malformed_by_label[label] += bad
+
     arms_out: dict[str, Any] = {}
     ordered: list[tuple[str, dict[str, Any]]] = []
-    for label, files in expand_inputs(paths):
-        reports = [parse_log_file(p) for p in files]
-        summary = summarize_arm(reports, details=details)
-        arms_out[label] = summary
-        ordered.append((label, summary))
-    return {"arms": arms_out}, ordered
+    for arm in arm_inputs:
+        reports = reports_by_label[arm.label]
+        trace_files_count = len(trace_files_by_label[arm.label]) + len(external_files_by_label[arm.label])
+        summary = summarize_arm(reports, details=details,
+                                trace_entries=entries_by_label[arm.label],
+                                trace_files=trace_files_count)
+        if trace_files_count:
+            summary["trace_malformed_lines"] = malformed_by_label[arm.label]
+        arms_out[arm.label] = summary
+        ordered.append((arm.label, summary))
+    report: dict[str, Any] = {"arms": arms_out}
+    if unmatched_trace_entries:
+        report["unmatched_trace_entries"] = unmatched_trace_entries
+    return report, ordered
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -457,6 +730,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             pass
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("logs", nargs="*", help="лог-файлы agent-loop или каталоги с *.log")
+    parser.add_argument("--trace", action="append", default=[], metavar="FILE",
+                        help="JSONL-трасса agent-macros --trace-file (файл или каталог), можно повторять; "
+                             "в каталогах рук *-tools.jsonl подхватываются автоматически")
     parser.add_argument("--json", action="store_true", help="вывести структурированный JSON")
     parser.add_argument("--details", action="store_true", help="добавить per-turn детали в JSON")
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
@@ -468,7 +744,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.logs:
         parser.error("укажи лог-файлы или каталоги (например, state/agent-logs)")
     try:
-        report, ordered = build_report(args.logs, details=args.details)
+        report, ordered = build_report(args.logs, details=args.details, trace_paths=args.trace)
     except FileNotFoundError as exc:
         print(f"ab-metrics: {exc}", file=sys.stderr)
         return 2
@@ -619,6 +895,112 @@ class AbMetricsTests(unittest.TestCase):
             self.assertIn("arm1-logs", proc2.stdout)
             self.assertIn("arm2-logs", proc2.stdout)
             self.assertIn("tool_calls", proc2.stdout)
+
+    def test_trace_file_merge_and_llm_gap(self) -> None:
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ab-metrics-trace-test-") as tmp:
+            arm = Path(tmp) / "arm1"
+            arm.mkdir()
+            log = arm / "Agent01.log"
+            log.write_text(
+                "[10:00:05] Agent01 rc=0 5.0s\nСрубил бревно.\n"
+                "[10:01:25] Agent01 rc=0 3.0s\nСкрафтил доски.\n", encoding="utf-8")
+            trace = arm / "Agent01-tools.jsonl"
+            lines = [
+                {"ts": _local_ts_ms(10, 0, 2), "tool": "find_block", "ms": 1000.0, "ok": True, "agent": "Agent01"},
+                {"ts": _local_ts_ms(10, 0, 4), "tool": "goto", "ms": 1500.0, "ok": True, "agent": "Agent01"},
+                {"ts": _local_ts_ms(10, 1, 24), "tool": "chat", "ms": 1000.0, "ok": True, "agent": "Agent01"},
+                {"ts": _local_ts_ms(10, 0, 30), "tool": "collect", "ms": 500.0, "ok": False, "agent": "Agent01"},
+                # Чужой агент в том же окне не должен уменьшать llm_gap Agent01.
+                {"ts": _local_ts_ms(10, 0, 3), "tool": "break", "ms": 1000.0, "ok": True, "agent": "Agent02"},
+            ]
+            trace.write_text(
+                "\n".join(json.dumps(line) for line in lines) + "\nnot json\n{\"ts\":1,\"tool\":\"x\"}\n",
+                encoding="utf-8")
+            report, _ordered = build_report([str(arm)], details=True)
+            m = report["arms"]["arm1"]
+            self.assertEqual(m["trace_files"], 1)
+            self.assertEqual(m["tool_calls_source"], "trace")
+            self.assertEqual(m["trace_malformed_lines"], 2)
+            self.assertEqual(m["tool_calls"], 5)
+            self.assertEqual(m["tool_calls_failed"], 1)
+            self.assertEqual(m["tool_counts"],
+                             {"break": 1, "chat": 1, "collect": 1, "find_block": 1, "goto": 1})
+            self.assertAlmostEqual(m["tool_time_s"], 5.0)
+            self.assertAlmostEqual(m["avg_tool_ms"], 1000.0)
+            self.assertAlmostEqual(m["max_tool_ms"], 1500.0)
+            # Внутри ходов: turn1 = 1.0 + 1.5 = 2.5s, turn2 = 1.0s; active = 8.0s.
+            self.assertAlmostEqual(m["tool_time_in_turns_s"], 3.5)
+            self.assertAlmostEqual(m["llm_gap_s"], 4.5)
+            self.assertAlmostEqual(m["active_turn_s"], 8.0)
+            # Per-agent разрез использует только записи Agent01 (agent mismatch отфильтрован).
+            agent_m = m["agents"]["Agent01.log"]
+            self.assertEqual(agent_m["tool_calls_source"], "trace")
+            self.assertEqual(agent_m["tool_calls"], 4)
+            self.assertAlmostEqual(agent_m["tool_time_s"], 4.0)
+            self.assertAlmostEqual(agent_m["llm_gap_s"], 4.5)
+            detail = m["turns_detail"]
+            self.assertEqual(len(detail), 2)
+            self.assertAlmostEqual(detail[0]["tool_time_s"], 2.5)
+            self.assertAlmostEqual(detail[0]["llm_gap_s"], 2.5)
+            self.assertEqual(detail[0]["tool_calls"], 2)
+            self.assertAlmostEqual(detail[1]["tool_time_s"], 1.0)
+            self.assertAlmostEqual(detail[1]["llm_gap_s"], 2.0)
+            self.assertEqual(detail[1]["tool_calls"], 1)
+
+            # Явный --trace к одному лог-файлу (single arm) и --json CLI.
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), str(log),
+                 "--trace", str(trace), "--json"],
+                capture_output=True, text=True, encoding="utf-8", timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(set(data["arms"]), {"Agent01"})
+            cli_m = data["arms"]["Agent01"]
+            self.assertEqual(cli_m["tool_calls_source"], "trace")
+            self.assertEqual(cli_m["tool_calls"], 5)
+            self.assertAlmostEqual(cli_m["llm_gap_s"], 4.5)
+
+    def test_trace_explicit_multi_arm_windows_and_unmatched(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="ab-metrics-trace-arms-") as tmp:
+            arm1 = Path(tmp) / "arm1"
+            arm2 = Path(tmp) / "arm2"
+            arm1.mkdir()
+            arm2.mkdir()
+            (arm1 / "Agent01.log").write_text("[10:00:05] Agent01 rc=0 5.0s\nok\n", encoding="utf-8")
+            (arm2 / "Agent01.log").write_text("[11:00:05] Agent01 rc=0 5.0s\nok\n", encoding="utf-8")
+            trace = Path(tmp) / "all-tools.jsonl"
+            lines = [
+                {"ts": _local_ts_ms(10, 0, 2), "tool": "find_block", "ms": 1000.0, "ok": True, "agent": "Agent01"},
+                {"ts": _local_ts_ms(11, 0, 2), "tool": "break", "ms": 2000.0, "ok": True, "agent": "Agent01"},
+                {"ts": _local_ts_ms(12, 0, 2), "tool": "give", "ms": 500.0, "ok": True, "agent": "Agent01"},
+            ]
+            trace.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+            report, _ordered = build_report([str(arm1), str(arm2)], trace_paths=[str(trace)], details=True)
+            m1 = report["arms"]["arm1"]
+            m2 = report["arms"]["arm2"]
+            self.assertEqual(m1["tool_calls_source"], "trace")
+            self.assertEqual(m1["tool_calls"], 1)
+            self.assertEqual(m1["tool_counts"], {"find_block": 1})
+            self.assertAlmostEqual(m1["tool_time_s"], 1.0)
+            self.assertAlmostEqual(m1["tool_time_in_turns_s"], 1.0)
+            self.assertAlmostEqual(m1["llm_gap_s"], 4.0)
+            self.assertEqual(m2["tool_calls_source"], "trace")
+            self.assertEqual(m2["tool_calls"], 1)
+            self.assertEqual(m2["tool_counts"], {"break": 1})
+            self.assertAlmostEqual(m2["tool_time_s"], 2.0)
+            self.assertAlmostEqual(m2["tool_time_in_turns_s"], 2.0)
+            self.assertAlmostEqual(m2["llm_gap_s"], 3.0)
+            self.assertEqual(report["unmatched_trace_entries"], 1)
+
+
+def _local_ts_ms(h: int, m: int, s: int, ms: int = 0) -> int:
+    """Локальная метка времени (фиксированная дата) в unix ms для синтетических трасс."""
+    base = time.mktime((2026, 1, 15, h, m, s, 0, 0, -1))
+    return int(round(base * 1000.0)) + ms
 
 
 if __name__ == "__main__":

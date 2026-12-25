@@ -12,7 +12,11 @@
   `macro_make_basic_tools`, которые сами вызывают только разрешённые инструменты того же
   MCP-сервера (find_block/goto/look_at/break/collect/inventory/state/chat/events/messages);
 - отклоняет любой инструмент вне allowlist (и макросы без флага) ошибкой -32602;
-- ограничивает время каждого вызова и макроса, корректно завершает дочерний процесс.
+- ограничивает время каждого вызова и макроса, корректно завершает дочерний процесс;
+- с `--trace-file PATH` (или `AW_TRACE_FILE`) пишет JSONL-трассу таймингов каждого
+  downstream `tools/call` (включая шаги макросов): `{"ts":unix_ms,"tool":...,"ms":...,
+  "ok":bool,"agent":AgentNN|null}`; только метаданные, без аргументов/ответов, stdout
+  остаётся чистым JSON-RPC; ошибка открытия/записи файла — только warning в stderr.
 
 Отдельный режим для отладки/интеграции без MCP-клиента:
     python scripts/agent-macros.py --socket <sock> --ctl <horizon-ctl> \
@@ -148,10 +152,76 @@ class ToolResult:
         self.kind = kind
 
 
+class TraceWriter:
+    """JSONL-трасса таймингов tools/call: только метаданные, без аргументов и ответов."""
+
+    def __init__(self, path: Optional[str], agent: Optional[str]):
+        self._fh: Optional[Any] = None
+        self._warned = False
+        self.agent = agent
+        if not path:
+            return
+        try:
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = open(target, "a", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            self._warn(f"cannot open trace file {path}: {exc}")
+
+    def _warn(self, message: str) -> None:
+        if not self._warned:
+            self._warned = True
+            try:
+                print(f"agent-macros: {message}", file=sys.stderr)
+            except Exception:
+                pass
+
+    def write(self, tool: str, started_perf: float, ok: bool) -> None:
+        if self._fh is None:
+            return
+        line = json.dumps({
+            "ts": int(time.time() * 1000),
+            "tool": str(tool),
+            "ms": round(max(0.0, (time.perf_counter() - started_perf) * 1000.0), 2),
+            "ok": bool(ok),
+            "agent": self.agent,
+        }, ensure_ascii=False, separators=(",", ":"))
+        try:
+            self._fh.write(line + "\n")
+            self._fh.flush()
+        except OSError as exc:
+            self._warn(f"cannot write trace file: {exc}")
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+
+def _infer_agent(sock: str, explicit: Optional[str]) -> Optional[str]:
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    match = re.search(r"agent(\d{1,2})", Path(str(sock)).name, re.IGNORECASE)
+    if match:
+        number = int(match.group(1))
+        if 1 <= number <= 99:
+            return f"Agent{number:02d}"
+    return None
+
+
 class Downstream:
     """Дочерний `horizon-ctl mcp`: построчный JSON-RPC, таймаут на запрос, без shell."""
 
-    def __init__(self, ctl: str, sock: str, timeout: float = DEFAULT_TIMEOUT_S):
+    def __init__(self, ctl: str, sock: str, timeout: float = DEFAULT_TIMEOUT_S,
+                 trace_file: Optional[str] = None, agent: Optional[str] = None):
         self.ctl = str(ctl)
         self.sock = str(sock)
         self.timeout = float(timeout)
@@ -175,8 +245,15 @@ class Downstream:
             )
         except OSError as exc:
             raise DownstreamError(f"cannot start horizon-ctl MCP: {exc}") from exc
+        self.tracer = TraceWriter(trace_file, agent)
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
+
+    def _trace(self, tool: str, started_perf: float, ok: bool) -> None:
+        try:
+            self.tracer.write(tool, started_perf, ok)
+        except Exception:
+            pass  # трасса никогда не должна ломать MCP-поток
 
     def _read_loop(self) -> None:
         try:
@@ -246,13 +323,17 @@ class Downstream:
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments or {}},
         }
+        started = time.perf_counter()
         try:
             reply = self.request(msg, timeout=timeout)
         except DownstreamTimeout as exc:
+            self._trace(name, started, False)
             return ToolResult(False, error=str(exc), kind="timeout")
         except DownstreamError as exc:
+            self._trace(name, started, False)
             return ToolResult(False, error=str(exc), kind="connection")
         if "error" in reply:
+            self._trace(name, started, False)
             err = reply.get("error")
             if isinstance(err, dict):
                 text = str(err.get("message") or "rpc error")
@@ -261,7 +342,9 @@ class Downstream:
             return ToolResult(False, raw=json.dumps(reply), error=text, kind="rpc")
         result = reply.get("result")
         if not isinstance(result, dict):
+            self._trace(name, started, False)
             return ToolResult(False, error="horizon-ctl returned no tool result")
+        self._trace(name, started, not bool(result.get("isError")))
         texts = []
         content = result.get("content")
         if isinstance(content, list):
@@ -284,10 +367,28 @@ class Downstream:
             return ToolResult(False, data=data, raw=raw, error=err_text, kind=kind)
         return ToolResult(True, data=data, raw=raw)
 
+    def forward_tool_call(self, msg: dict, name: str, timeout: float) -> dict:
+        """Переслать разрешённый tools/call и записать тайминг в трассу."""
+        started = time.perf_counter()
+        try:
+            reply = self.request(msg, timeout=timeout)
+        except Exception:
+            self._trace(name, started, False)
+            raise
+        reply["id"] = msg.get("id")
+        result = reply.get("result")
+        ok = "error" not in reply and isinstance(result, dict) and not bool(result.get("isError"))
+        self._trace(name, started, ok)
+        return reply
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        try:
+            self.tracer.close()
+        except Exception:
+            pass
         proc = self.proc
         try:
             if proc.stdin is not None:
@@ -896,7 +997,7 @@ def run_proxy(downstream: Downstream, allow_macros: bool, call_timeout: float,
                         result = _modern_frame(result, params, server_info)
                         _emit({"jsonrpc": "2.0", "id": mid, "result": result})
                     elif name in ALLOWED_TOOLS:
-                        reply = _forward(downstream, msg, call_timeout)
+                        reply = downstream.forward_tool_call(msg, name, call_timeout)
                         _emit(reply)
                     else:
                         _emit(_rpc_error(mid, -32602, f"Unknown tool {name}"))
@@ -956,14 +1057,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help=f"total macro execution budget, seconds (default {DEFAULT_MACRO_BUDGET_S:g})")
     parser.add_argument("--craft-wait", type=float, default=DEFAULT_CRAFT_WAIT_S,
                         help=f"how long to wait for a [craft] reply, seconds (default {DEFAULT_CRAFT_WAIT_S:g})")
+    parser.add_argument("--trace-file", default=os.environ.get("AW_TRACE_FILE"),
+                        help="append JSONL timing records of downstream tools/call to this file "
+                             "(or AW_TRACE_FILE); arguments and outputs are never logged")
+    parser.add_argument("--agent", default=os.environ.get("AW_AGENT"),
+                        help="AgentNN written to trace records (or AW_AGENT; inferred from agentNN.sock)")
     parser.add_argument("--json", metavar="JSON", default=None,
                         help="standalone one-shot macro instead of MCP stdio; e.g. "
                              "'{\"macro\":\"macro_craft\",\"arguments\":{\"item\":\"stick\",\"count\":2}}'")
     args = parser.parse_args(argv)
     if not args.socket:
         parser.error("--socket is required (or set AW_SOCKET)")
+    agent = _infer_agent(args.socket, args.agent)
     try:
-        downstream = Downstream(args.ctl, args.socket, timeout=args.timeout)
+        downstream = Downstream(args.ctl, args.socket, timeout=args.timeout,
+                                trace_file=args.trace_file, agent=agent)
     except DownstreamError as exc:
         print(f"agent-macros: {exc}", file=sys.stderr)
         return 2
@@ -1448,6 +1556,107 @@ class AgentMacrosTests(unittest.TestCase):
         self.assertIn("no [craft] reply", summary["error"])
         self.assertLess(elapsed, 4.0)
         self.assertEqual(client.close(), 0)
+
+    def test_trace_file_forwarded_tool_fields_and_no_args(self) -> None:
+        trace_path = self.tmp / "nested" / "dir" / "Agent01-tools.jsonl"
+        client = self._client(allow_macros=True,
+                              extra_args=["--trace-file", str(trace_path), "--agent", "Agent01"])
+        client.initialize()
+        before_ms = int(time.time() * 1000)
+        reply = client.call_tool("state")
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error)
+        self.assertEqual(summary["screen"], "playing")
+        # Запрещённый инструмент не должен попадать в трассу (и не пересылается).
+        bad = client.call_tool("quit")
+        self.assertIn("error", bad)
+        self.assertEqual(client.close(), 0)
+        after_ms = int(time.time() * 1000)
+        self.assertTrue(trace_path.is_file(), "trace file was not created with parent dirs")
+        raw = trace_path.read_text(encoding="utf-8")
+        lines = [line for line in raw.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, raw)
+        entry = json.loads(lines[0])
+        self.assertEqual(set(entry), {"ts", "tool", "ms", "ok", "agent"})
+        self.assertEqual(entry["tool"], "state")
+        self.assertIs(entry["ok"], True)
+        self.assertEqual(entry["agent"], "Agent01")
+        self.assertIsInstance(entry["ts"], int)
+        self.assertGreaterEqual(entry["ts"], before_ms - 1000)
+        self.assertLessEqual(entry["ts"], after_ms + 1000)
+        self.assertIsInstance(entry["ms"], (int, float))
+        self.assertGreaterEqual(entry["ms"], 0.0)
+        self.assertLess(entry["ms"], 10_000.0)
+        # Ни аргументов, ни ответа инструмента в трассе нет.
+        for forbidden_text in ("player", "block_pos", "screen", "arguments"):
+            self.assertNotIn(forbidden_text, raw)
+
+    def test_trace_file_macro_steps_and_failure_ok_flag(self) -> None:
+        trace_path = self.tmp / "macro-tools.jsonl"
+        client = self._client(allow_macros=True,
+                              extra_args=["--trace-file", str(trace_path), "--agent", "Agent02"])
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 2, "log_type": "oak_log"})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        reply = client.call_tool("macro_craft", {"item": "stick", "count": 1})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        self.assertEqual(client.close(), 0)
+        raw = trace_path.read_text(encoding="utf-8")
+        entries = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertTrue(entries)
+        for entry in entries:
+            self.assertEqual(set(entry), {"ts", "tool", "ms", "ok", "agent"})
+            self.assertEqual(entry["agent"], "Agent02")
+            self.assertGreaterEqual(entry["ms"], 0.0)
+            self.assertLess(entry["ms"], 10_000.0)
+        tools = [entry["tool"] for entry in entries]
+        for expected in ("state", "inventory", "find_block", "goto", "look_at", "break",
+                         "collect", "chat", "events"):
+            self.assertIn(expected, tools)
+        self.assertEqual(tools.count("break"), 2)
+        self.assertTrue(all(entry["ok"] for entry in entries))
+        # Аргументы макросов и содержимое ответов не логируются.
+        for forbidden_text in ("oak_log", "!craft", "stick", "player", "block_pos", "arguments"):
+            self.assertNotIn(forbidden_text, raw)
+
+        # Ошибочный/таймаутный downstream-вызов пишется с ok=false.
+        bad_trace = self.tmp / "timeout-tools.jsonl"
+        client = self._client(allow_macros=True,
+                              extra_args=["--macro-budget", "1.2", "--trace-file", str(bad_trace),
+                                          "--agent", "Agent03"],
+                              env={"FAKE_MODE": "hang_break"})
+        client.initialize()
+        reply = client.call_tool("macro_chop_tree", {"count": 2, "log_type": "oak_log"}, timeout=10)
+        summary, is_error = _tool_summary(reply)
+        self.assertTrue(is_error)
+        state = client.call_tool("state", timeout=10)
+        self.assertFalse(_tool_summary(state)[1])
+        self.assertEqual(client.close(), 0)
+        entries = [json.loads(line) for line in bad_trace.read_text(encoding="utf-8").splitlines() if line.strip()]
+        breaks = [entry for entry in entries if entry["tool"] == "break"]
+        self.assertTrue(breaks, entries)
+        self.assertTrue(any(entry["ok"] is False for entry in breaks), breaks)
+        self.assertTrue(any(entry["ms"] >= 300.0 for entry in breaks), breaks)
+
+    def test_trace_file_unwritable_warns_without_failing(self) -> None:
+        blocker = self.tmp / "not-a-directory"
+        blocker.write_text("x", encoding="utf-8")
+        bad_trace = blocker / "trace.jsonl"  # родитель — файл, создать каталог нельзя
+        env = dict(os.environ)
+        env.update({"PYTHONIOENCODING": "utf-8", "FAKE_TRACE": str(self.trace),
+                    "AW_TRACE_FILE": str(bad_trace), "AW_AGENT": "Agent04"})
+        payload = json.dumps({"macro": "macro_craft", "arguments": {"item": "stick", "count": 1}})
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--ctl", str(self.fake),
+             "--socket", "fake.sock", "--json", payload],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        summary = json.loads(proc.stdout)  # stdout остаётся чистым JSON даже с warning
+        self.assertTrue(summary["ok"])
+        self.assertIn("trace file", proc.stderr.lower())
 
     def test_standalone_json_mode(self) -> None:
         env = dict(os.environ)

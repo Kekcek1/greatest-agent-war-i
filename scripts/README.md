@@ -84,7 +84,8 @@ TPS ≥ 19.5, MSPT < 40 мс, суммарная RAM ≤ 8 ГБ. Результ�
 Лёгкий stdio MCP-прокси перед per-agent `horizon-ctl --socket <sock> mcp`:
 
 ```text
-pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agentNN.sock> [--allow-macros]
+pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agentNN.sock>
+                 [--allow-macros] [--trace-file <AgentNN-tools.jsonl>] [--agent AgentNN]
                  --stdio--> <horizon-ctl> --socket <agentNN.sock> mcp
 ```
 
@@ -118,6 +119,19 @@ pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agen
   `--craft-wait` (6 с), таймаут пересылаемого вызова `--timeout` (90 с). Дочерний процесс
   запускается только через argv (`ctl`, `--socket`, `sock`, `mcp`), без shell; на EOF/выходе
   stdin закрывается и процесс завершается (wait → terminate → kill).
+- **Трасса таймингов `--trace-file PATH`** (или env `AW_TRACE_FILE`): на каждый downstream
+  `tools/call` — и пересланный агенту разрешённый вызов, и каждый внутренний шаг макросов
+  (`find_block`, `goto`, `look_at`, `break`, `collect`, `chat`, `events`, `inventory`, …) —
+  в файл дописывается одна JSON-строка и сразу сбрасывается (flush):
+  ```json
+  {"ts":1766650000123,"tool":"break","ms":412.5,"ok":true,"agent":"Agent01"}
+  ```
+  Поля: `ts` — unix ms **окончания** вызова, `tool` — имя инструмента, `ms` — длительность
+  в миллисекундах, `ok` — успех (`isError`/JSON-RPC error/таймаут → `false`), `agent` —
+  `AgentNN` из `--agent`/`AW_AGENT` (иначе выводится из имени сокета `agentNN.sock`, иначе
+  `null`). **Аргументы и ответы инструментов не пишутся** — только эти пять полей. Каталоги
+  создаются автоматически; при недоступном пути — одно предупреждение в stderr, работа
+  продолжается; stdout всегда остаётся чистым JSON-RPC (трасса только в файл).
 - Отладка без MCP-клиента:
   `python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <sock> --json '{"macro":"macro_craft","arguments":{"item":"stick","count":2}}'`
   (код возврата 0 при `ok`, 1 при ошибке макроса, 2 при неверном JSON/макросе).
@@ -128,14 +142,18 @@ pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agen
 `horizon-ctl ... mcp` и передаёт pi `--tools mcp__horizon_agentNN__<tool>` только для
 `ALLOWED_TOOLS`. Для arm 2 на стороне оператора/рантайма нужно:
 
-1. В `mcp.json` агента указать прокси (имя сервера оставить `horizon_agentNN`):
+1. В `mcp.json` агента указать прокси (имя сервера оставить `horizon_agentNN`) и включить
+   трассу таймингов (для A/B-замера arm 2 трасса обязательна; имя файла удобно давать как
+   `AgentNN-tools.jsonl`, чтобы `ab-metrics.py` находил его автоматически):
    ```json
    {
      "mcpServers": {
        "horizon_agent01": {
          "command": "python3",
          "args": ["<abs>/scripts/agent-macros.py", "--ctl", "<abs>/horizon-ctl",
-                  "--socket", "<abs>/run/agent01.sock", "--allow-macros"]
+                  "--socket", "<abs>/run/agent01.sock", "--allow-macros",
+                  "--agent", "Agent01",
+                  "--trace-file", "<abs>/state/ab/arm2-r1/Agent01-tools.jsonl"]
        }
      }
    }
@@ -143,50 +161,77 @@ pi --stdio--> python3 scripts/agent-macros.py --ctl <horizon-ctl> --socket <agen
 2. В список `--tools` для pi добавить
    `mcp__horizon_agent01__macro_chop_tree,mcp__horizon_agent01__macro_craft,mcp__horizon_agent01__macro_make_basic_tools`
    (без этого pi не покажет макросы агенту, даже если прокси их отдаёт).
-3. Arm 1 — без изменений (прямой `horizon-ctl mcp`) или тот же прокси без `--allow-macros`.
-   Старт мира/позиции/провайдер/модель и `--tools` у arm 1 и arm 2 должны совпадать, кроме
-   трёх макросов.
+3. Arm 1 — без изменений (прямой `horizon-ctl mcp`; тогда трассы нет) **или** (рекомендуется
+   для симметричного сравнения) тот же прокси **без** `--allow-macros`, но с `--agent` и
+   своим `--trace-file` в каталог arm 1 (`.../arm1-r1/Agent01-tools.jsonl`). Старт мира/позиции,
+   провайдер/модель и `--tools` у arm 1 и arm 2 должны совпадать, кроме трёх макросов.
 
-### `scripts/ab-metrics.py` — метрики по логам `state/agent-logs/AgentNN.log`
+### `scripts/ab-metrics.py` — метрики по логам `AgentNN.log` (+ трасса `--trace`)
 
 ```sh
-python3 scripts/ab-metrics.py state/ab/arm1 state/ab/arm2 [--json] [--details]
+python3 scripts/ab-metrics.py state/ab/arm1-r1 state/ab/arm2-r1 [--json] [--details]
+python3 scripts/ab-metrics.py state/ab/arm1-r1 state/ab/arm2-r1 --trace <AgentNN-tools.jsonl> [--trace ...]
 ```
 
 Аргументы — файлы логов или каталоги с `*.log`; каждый аргумент = одна «рука» (arm), внутри
-каталога логи агрегируются. Текстовый вывод даёт блоки по рукам и сравнительную таблицу;
-`--json` — структурированный результат (`arms -> metrics + agents`), `--details` добавляет
-per-turn список в JSON.
+каталога логи агрегируются. Трасса таймингов (`agent-macros.py --trace-file`):
+- **автоопределение**: в каталоге руки ищутся `*-tools.jsonl` (например, `Agent01-tools.jsonl`);
+  для одиночного лог-файла — соседний `<stem>-tools.jsonl`;
+- **явно**: `--trace FILE` (повторяемый; можно каталог — берутся `*-tools.jsonl`/`*.jsonl`).
+  Файл привязывается к руке, если лежит в её каталоге (или если рука одна); при нескольких
+  руках и файле вне их каталогов записи раскладываются по окнам времени ходов (агент + время);
+  не попавшие ни в один ход считаются в `unmatched_trace_entries` верхнего уровня JSON.
+
+Текстовый вывод даёт блоки по рукам и сравнительную таблицу; `--json` — структурированный
+результат (`arms -> metrics + agents`, при `--details` ещё и `turns_detail`).
 
 Что считается по формату `agent-loop.py` (шапка `[HH:MM:SS] AgentNN rc=… …s` / `TIMEOUT` /
 `ERROR`, затем stdout до 2000 символов и `stderr: …`):
 
 - ходы, `ok`/`rc_failed`/`timeout`/`error`, длительности (у `TIMEOUT` — значение таймаута;
   у `ERROR` длительности нет), `avg`/`max`;
-- `active_turn_s` = сумма длительностей ходов (LLM + ожидание MCP вместе),
-  `idle_gap_s` = паузы между ходами (по `end - duration` и меткам времени, с переходом через
-  полночь), `wall_span_s` = самый длинный интервал среди логов руки, `turns/min`;
-- `tool_calls` — только явные маркеры `mcp__<server>__<tool>` в stdout (если pi их не печатает,
-  будет 0 — это не значит, что вызовов не было);
+- `active_turn_s` = сумма длительностей ходов, `idle_gap_s` = паузы между ходами (по
+  `end - duration` и меткам времени, с переходом через полночь), `wall_span_s` = самый
+  длинный интервал среди логов руки, `turns/min`;
+- если трасса есть (`tool_calls_source: "trace"`): `tool_calls` = число записей трассы,
+  `tool_counts`, `tool_calls_failed`, `tool_time_s` = сумма `ms`, `avg_tool_ms`/`max_tool_ms`,
+  `tool_time_in_turns_s` = сумма пересечений интервалов `[ts-ms, ts]` с окнами ходов (одного
+  агента), `llm_gap_s` = Σ(`duration_s` хода − tool-time внутри хода, не меньше 0); `--details`
+  добавляет `tool_time_s`/`llm_gap_s`/`tool_calls` по каждому ходу;
+- без трассы (`tool_calls_source: "stdout_markers"`/`"none"`): `tool_calls` — только явные
+  маркеры `mcp__<server>__<tool>` в stdout (если pi их не печатает, будет 0 — это не значит,
+  что вызовов не было), `tool_time_s`/`llm_gap_s` = `null`;
 - `logs_collected` — из JSON-сводок `logs_collected` или `items` с ключами `*_log`/`*_stem`
   в stdout; `crafted_items` — из строк `[craft] crafted Nx item` в stdout;
 - `tokens`/`cost_usd` — только если в stdout есть JSON `usage`/`total_tokens`/`cost*`
   (или строка `tokens: N`); в штатном `agent-loop` их нет → `null`.
 
-Ограничения: в логе `agent-loop` нет отметок времени на отдельных tool-call и нет
-токенов/стоимости; разделить внутри хода «время LLM» и «время MCP» по такому логу нельзя.
-Для точного замера MCP-времени/токенов нужен отдельный источник (JSON-режим pi или
-инструментирование на стороне рантайма/сервера), это не входит в текущие скрипты.
+Ограничения и приблизительность:
+- В логе `agent-loop` нет отметок времени на отдельных tool-call, поэтому связка трассы с
+  логом — **приблизительная по окнам времени**: `ts` трассы переводится в локальное время
+  суток (`time.localtime`), сравнивается с `[end-duration, end]` хода; часы и часовой пояс
+  машины, где шли агенты, и машины, где считается отчёт, должны совпадать. `ts` — момент
+  окончания вызова, интервал вызова `[ts-ms, ts]`.
+- `llm_gap_s` — оценка «LLM + прочий оверхед» = длительность хода минус пересечение с
+  tool-вызовами; вызовы вне окон ходов входят в `tool_time_s`, но не в `llm_gap_s`. Если
+  несколько агентов пишут в одну трассу без `agent` (`null`), временные окна могут
+  пересекаться — задавайте `--agent AgentNN` (и отдельный `--trace-file` на агента).
+- Токены/стоимость по-прежнему только из stdout, если pi их печатает; в штатном
+  `agent-loop` их нет.
 
 ### План A/B-теста (arm 1 vs arm 2)
 
 - Одинаковый старт для обеих рук: тот же мир/сид, стартовые позиции, промты, модель/провайдер
   (низкий/без reasoning), лимит ходов; камера PoC — отдельно и не влияет на замер.
 - По 2 повтора на руку, каждый 20–30 минут; логи каждой руки складывать в отдельные каталоги
-  (`state/ab/arm1-r1/`, `arm2-r1/`, …) или запускать сразу с `state/agent-logs`.
-- Сравнивать: `turns`, `active_turn_s`, `avg_turn_s`, `idle_gap_s`, `tool_calls` (если видны),
+  (`state/ab/arm1-r1/`, `arm2-r1/`, …). В arm 2 обязательно включить `--trace-file` у прокси
+  (файл `AgentNN-tools.jsonl` в каталоге руки); в arm 1 — либо прокси без `--allow-macros` с
+  такой же трассой (симметрично), либо прямой `horizon-ctl` без трассы.
+- Сравнивать: `turns`, `active_turn_s`, `avg_turn_s`, `idle_gap_s`, `tool_calls`,
+  `tool_time_s`, `avg_tool_ms`/`max_tool_ms`, `tool_time_in_turns_s`, `llm_gap_s`,
   `logs_collected`, `crafted_items`, `timeouts`/`errors`; при наличии — `tokens`/`cost_usd`.
 - Проверка скриптов на стенде без сервера (фейковый `horizon-ctl` как `.py`, реальные
   сабпроцессы stdio MCP):
-  `python3 scripts/agent-macros.py --self-test` и `python3 scripts/ab-metrics.py --self-test`.
+  `python3 scripts/agent-macros.py --self-test` (16 тестов, включая трассу) и
+  `python3 scripts/ab-metrics.py --self-test` (7 тестов, включая слияние с трассой).
   (Путь `*.py` в `--ctl` запускается через `sys.executable`, обычный `horizon-ctl` — напрямую.)

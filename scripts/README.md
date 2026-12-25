@@ -270,3 +270,74 @@ python3 scripts/ab-metrics.py state/ab/arm1-r1 state/ab/arm2-r1 --trace <AgentNN
   и time budget) и `python3 scripts/ab-metrics.py --self-test` (7 тестов, включая слияние
   с трассой). (Путь `*.py` в `--ctl` запускается через `sys.executable`, обычный
   `horizon-ctl` — напрямую.)
+
+## Cues для видео-камеры (`scripts/cues-writer.py`)
+
+Standalone Python 3 (stdlib) генератор стороны A для контракта `docs/horizon/VIDEO-CAMERA.md`:
+читает `events.jsonl` мода `agentwar-core`, `referee.jsonl` и `agents-status.json`, дописывает
+`video/cues.jsonl`. Watcher стороны B только tail-ит `cues.jsonl`; режиссёр/мод не меняются.
+
+```sh
+# разовый проход по текущим файлам
+AW_GAME_EVENTS_FILE="$HOME/aw/state/events.jsonl" \
+AW_REFEREE_FILE="$HOME/aw/state/referee.jsonl" \
+AW_STATUS_FILE="$HOME/aw/state/agents-status.json" \
+AW_CUES_FILE="$HOME/aw/state/video/cues.jsonl" \
+AW_BED_WOLVES="10,64,10" AW_BED_RAVENS="-10,64,-10" \
+python3 scripts/cues-writer.py --once
+
+# tail (по умолчанию --interval 1.0; координаты кроватей обязательны для bed_break)
+python3 scripts/cues-writer.py \
+  --events "$HOME/aw/state/events.jsonl" \
+  --referee "$HOME/aw/state/referee.jsonl" \
+  --status "$HOME/aw/state/agents-status.json" \
+  --out "$HOME/aw/state/video/cues.jsonl" \
+  --bed-wolves 10,64,10 --bed-ravens=-10,64,-10 \
+  [--cursor-file "$HOME/aw/state/video/cues.jsonl.cursor.json"] [--interval 1.0]
+```
+
+Пути по умолчанию: `AW_STATE_DIR`, иначе `$HOME/aw/state`, иначе локальный `./state`
+(`<state>/events.jsonl`, `<state>/referee.jsonl`, `<state>/agents-status.json`,
+`<state>/video/cues.jsonl`). Env-переменные: `AW_GAME_EVENTS_FILE`, `AW_REFEREE_FILE`,
+`AW_STATUS_FILE`, `AW_CUES_FILE`, `AW_BED_WOLVES`, `AW_BED_RAVENS`; `--cursor-file` по
+умолчанию `<out>.cursor.json`. `--once` обрабатывает текущие файлы и выходит; без него —
+опрос раз в `--interval` с ожиданием отсутствующих файлов; SIGINT/SIGTERM/SIGHUP — штатный
+выход с сохранением cursor и сбросом буфера.
+
+Формат cues: одна строка — один компактный JSON (UTF-8, LF, `ensure_ascii=False`), flush
+после каждой записи; поля `{"ts":unix_ms,"kind":...,"actor":AgentNN|null,"target":...|null,
+"text":...}`; `text` нормализуется и обрезается до 200 символов; в `actor`/`target`
+допускаются только `Agent01..Agent08` и стороны `wolves`/`ravens`.
+
+| Источник | Условие | Cue |
+|---|---|---|
+| `events.jsonl` `death` | `data.killer` и жертва — AgentNN разных племён (Agent01–04 = wolves, Agent05–08 = ravens); свои/мобы/не-AgentNN игнорируются | `pvp_kill`: actor=убийца, target=жертва, `PvP KILL <killer> → <victim>` |
+| `events.jsonl` `damage` | `actor` — атакующий AgentNN, `data.victim` — жертва AgentNN разных племён; `data.amount` опционально | `damage`: actor=атакующий, target=жертва, `HIT <A> → <V> (-<amount>:.2)` (без amount — без скобок) |
+| `events.jsonl` `respawn` | `actor` — AgentNN | `respawn`: actor, target=null, `respawn <actor>` |
+| `events.jsonl` `rule_violation` | `actor` — AgentNN, `data.rule` непустой | `rule_violation`: actor, target=null, `rule_violation: <rule>` |
+| `events.jsonl` `block_break` | блок `*_bed`/`minecraft:bed`, `actor` — AgentNN, `data.pos` совпал с кроватью стороны (точная клетка или соседняя половина по x/z на том же y — как в режиссёре) | `bed_break`: actor, target=`ravens`/`wolves`, `Bed broken: <side>`; без координат/не та позиция — skip |
+| `referee.jsonl` `type=="phase"` | `phase`/`text` ∈ `peace`/`war`/`ended`, отлично от `last_phase` в cursor | `phase`: actor/target=null, text=фаза |
+| `agents-status.json` `winner` | `winner` ∈ `wolves`/`ravens` и отлично от `last_winner` в cursor; `ts` = `updatedAt` (иначе now) | `winner`: actor=null, target=`winner`, `WINNER: <winner>` |
+
+Cursor/dedup/ротация: `--cursor-file` хранит JSON `{version, offsets:{<abs path>:byte_offset},
+last_phase, last_winner}` (атомарная запись через `.tmp` + replace); offsets читаются с
+сохранённой позиции, неполная строка без `\n` в tail остаётся на следующий опрос; если
+размер файла стал меньше offset (усечение/ротация) — чтение с 0. Malformed/non-JSON строки,
+неизвестные типы и события с не-AgentNN именами игнорируются; `phase`/`winner` дедуплицируются
+между запусками через cursor.
+
+Ограничения:
+- `bed_break` возможен только при заданных `--bed-wolves`/`--bed-ravens` (или env); координаты
+  должна передавать сторона A (режиссёр использует те же `AW_BED_*`); без них или при
+  несовпадении позиции cue пропускается. Фаза не проверяется: cue эмитится на фактический
+  `block_break` кровати (победителя определяет режиссёр и `agents-status.json`).
+- Ничья / `phase=ended` без `winner` — `winner`-cue не эмитится (контракт требует target
+  `wolves`/`ravens`); при новом матче с тем же победителем нужен новый `--out`/cursor (по
+  контракту файл cues ротируется на старте матча, cursor — сбросить/удалить).
+- Ротация ловится по `size < offset`; если новый файл уже больше старого offset к моменту
+  опроса, начало может быть пропущено — для нового матча/лога сбрасывайте cursor (или
+  используйте отдельный cursor на файл).
+- Токены/секреты не читаются; в cues попадают только `AgentNN`, стороны и текст правил/фраз.
+- Self-test: `python3 scripts/cues-writer.py --self-test` (10 тестов, temp fixtures:
+  pvp/damage/respawn/rule_violation, кровати обе половины/стороны, phase/winner dedup,
+  cursor resume, truncation, malformed/format/limit, env defaults).

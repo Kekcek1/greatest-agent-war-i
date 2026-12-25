@@ -54,7 +54,7 @@ ALLOWED_TOOLS = [
     "state", "inventory", "entities", "find_block", "block", "looking_at",
     "messages", "events", "goto", "look_at", "break", "place", "interact",
     "use_item", "select", "attack", "hunt", "collect", "drop", "respawn",
-    "stop", "chat", "wait", "wait_for",
+    "stop", "chat", "wait", "wait_for", "close",
 ]
 
 MACRO_TOOL_NAMES = ("macro_chop_tree", "macro_craft", "macro_make_basic_tools")

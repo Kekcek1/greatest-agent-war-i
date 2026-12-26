@@ -33,9 +33,10 @@ AGENTS: dict[str, tuple[str, str, str, str]] = {
     "Agent14": ("wolves", "Волки", "воин-разведчик", "warrior"),
 }
 
-# Наборы промтов: legacy (prompts/) для Agent01-08 и prompts6/ для Agent09-14.
+# Наборы промтов: unified (prompts_unified/) для 6+6, legacy (prompts/) для Agent01-08 и prompts6/ для Agent09-14.
 SIX_AGENTS = frozenset(f"Agent{n:02d}" for n in range(9, 15))
-DEFAULT_AGENTS = ",".join(f"Agent{n:02d}" for n in range(1, 9))
+ROSTER_6V6 = frozenset(f"Agent{n:02d}" for n in (1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14))
+DEFAULT_AGENTS = ",".join(f"Agent{n:02d}" for n in range(1, 7))
 
 ALLOWED_TOOLS = [
     "state", "inventory", "entities", "find_block", "block", "looking_at",
@@ -163,8 +164,35 @@ def setup_agent_dir(root: Path, name: str, ctl: Path, sock: Path) -> Path:
     return proj
 
 
+def is_unified_prompt_dir(prompts_dir: Path) -> bool:
+    return (
+        (prompts_dir / "base.md").is_file()
+        and (prompts_dir / "teams").is_dir()
+        and (prompts_dir / "roles").is_dir()
+        and (prompts_dir / "agents").is_dir()
+    )
+
+
+def unified_team_info(name: str) -> tuple[str, str, str, str, str]:
+    """team_key, team_label, allies, enemies, defender для prompts_unified/."""
+    if name in ROSTER_6V6 and name >= "Agent09":
+        return "wolves", "Волки", "Agent09–Agent14", "Agent01–Agent06", "Agent14"
+    return "ravens", "Вороны", "Agent01–Agent06", "Agent09–Agent14", "Agent05"
+
+
+def fill_unified_placeholders(text: str, name: str) -> str:
+    _team_key, base_team, allies, enemies, defender = unified_team_info(name)
+    return (text
+            .replace("{TEAM}", base_team)
+            .replace("{ALLIES}", allies)
+            .replace("{ENEMIES}", enemies)
+            .replace("{DEFENDER}", defender))
+
+
 def prompt_layout(prompts_dir: Path, name: str, six: bool = False) -> tuple[Path, Path, Path]:
-    """Возвращает (base, role, agent); для Agent09-14 — файлы prompts6/."""
+    """Возвращает (base, roles, agents); unified — для всех Agent01-06/09-14, prompts6 — только Agent09-14."""
+    if name in ROSTER_6V6 and is_unified_prompt_dir(prompts_dir):
+        return prompts_dir / "base.md", prompts_dir / "roles", prompts_dir / "agents"
     if six:
         return (
             prompts_dir / "base6.md",
@@ -182,17 +210,32 @@ def build_system_prompt(prompts_dir: Path, name: str, team_label: str, role_key:
                         brief_path: Path, six: bool = False) -> str:
     parts: list[str] = []
     base_path, roles_dir, agents_dir = prompt_layout(prompts_dir, name, six=six)
+    unified = name in ROSTER_6V6 and is_unified_prompt_dir(prompts_dir)
     if base_path.is_file():
-        # В prompts/base.md есть плейсхолдер {Волки|Вороны}; в prompts6/base6.md
-        # племя (Волки) и противник заданы фиксированным текстом — replace безопасен.
-        parts.append(base_path.read_text(encoding="utf-8").replace("{Волки|Вороны}", team_label))
+        base_text = base_path.read_text(encoding="utf-8")
+        if unified:
+            base_text = fill_unified_placeholders(base_text, name)
+        else:
+            # В prompts/base.md есть плейсхолдер {Волки|Вороны}; в prompts6/base6.md
+            # племя (Волки) и противник заданы фиксированным текстом — replace безопасен.
+            base_text = base_text.replace("{Волки|Вороны}", team_label)
+        parts.append(base_text)
+    if unified:
+        team_key = unified_team_info(name)[0]
+        team_file = prompts_dir / "teams" / f"{team_key}.md"
+        if team_file.is_file():
+            parts.append(fill_unified_placeholders(team_file.read_text(encoding="utf-8"), name))
     role = roles_dir / f"{role_key}.md"
     if role.is_file():
-        parts.append(role.read_text(encoding="utf-8"))
+        role_text = role.read_text(encoding="utf-8")
+        parts.append(fill_unified_placeholders(role_text, name) if unified else role_text)
     agent = agents_dir / f"{name}.md"
     if agent.is_file():
-        parts.append(agent.read_text(encoding="utf-8"))
-    parts.append(brief_path.read_text(encoding="utf-8"))
+        agent_text = agent.read_text(encoding="utf-8")
+        parts.append(fill_unified_placeholders(agent_text, name) if unified else agent_text)
+    if brief_path.is_file():
+        brief_text = brief_path.read_text(encoding="utf-8")
+        parts.append(fill_unified_placeholders(brief_text, name) if unified else brief_text)
     return "\n\n".join(parts)
 
 
@@ -200,6 +243,9 @@ def missing_prompt_files(prompts_dir: Path, name: str, role_key: str, brief_path
                          six: bool = False) -> list[Path]:
     base_path, roles_dir, agents_dir = prompt_layout(prompts_dir, name, six=six)
     required = [base_path, roles_dir / f"{role_key}.md", agents_dir / f"{name}.md"]
+    if name in ROSTER_6V6 and is_unified_prompt_dir(prompts_dir):
+        team_key = unified_team_info(name)[0]
+        required.append(prompts_dir / "teams" / f"{team_key}.md")
     if brief_path is not None:
         required.append(brief_path)
     return [path for path in required if not path.is_file()]
@@ -215,7 +261,9 @@ def resolve_prompts6_dir(explicit: str | None, root: Path, legacy_explicit: str 
         candidates.append(Path(legacy_explicit))
     else:
         candidates.extend([
+            root / "prompts6" / "speed",
             root / "prompts6",
+            Path(__file__).resolve().parent.parent / "prompts6" / "speed",
             Path(__file__).resolve().parent.parent / "prompts6",
         ])
     for candidate in candidates:
@@ -223,6 +271,35 @@ def resolve_prompts6_dir(explicit: str | None, root: Path, legacy_explicit: str 
             return candidate
     raise SystemExit("agent-loop: каталог prompts6 не найден; укажи --prompts6-dir PATH "
                      "(или --prompts-dir PATH с base6.md)")
+
+
+def resolve_unified_dir(explicit: str | None, root: Path, legacy_explicit: str | None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    elif legacy_explicit and is_unified_prompt_dir(Path(legacy_explicit)):
+        candidates.append(Path(legacy_explicit))
+    else:
+        candidates.extend([
+            root / "prompts_unified",
+            Path(__file__).resolve().parent.parent / "prompts_unified",
+        ])
+    for candidate in candidates:
+        if is_unified_prompt_dir(candidate):
+            return candidate
+    return None
+
+
+def resolve_unified_brief(root: Path) -> Path:
+    for candidate in (
+        root / "prompts_unified" / "brief.md",
+        Path(__file__).resolve().parent.parent / "prompts_unified" / "brief.md",
+        root / "docs" / "horizon" / "agents-brief.md",
+        Path(__file__).resolve().parent.parent / "docs" / "horizon" / "agents-brief.md",
+    ):
+        if candidate.is_file():
+            return candidate
+    raise SystemExit("agent-loop: не найден brief unified-промтов")
 
 
 def resolve_brief(explicit: str | None, root: Path, *, six: bool = False) -> Path:
@@ -367,8 +444,13 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
     log = open(log_path, "a", encoding="utf-8")
     team, team_label, role, role_key = AGENTS[name]
     six = name in SIX_AGENTS
-    prompts_dir = Path(args.prompts6_dir if six else args.prompts_dir)
-    brief_path = Path(args.brief_six if six else args.brief_legacy)
+    use_unified = bool(getattr(args, "unified_dir", None)) and name in ROSTER_6V6
+    if use_unified:
+        prompts_dir = Path(args.unified_dir)
+        brief_path = Path(args.brief_unified)
+    else:
+        prompts_dir = Path(args.prompts6_dir if six else args.prompts_dir)
+        brief_path = Path(args.brief_six if six else args.brief_legacy)
     system_prompt = build_system_prompt(prompts_dir, name, team_label, role_key, brief_path, six=six)
     order_index = args.name_index.get(name, int(name[-2:]) - 1)
     system_prompt += (
@@ -441,19 +523,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pi", default=str(Path.home() / ".bun/bin/pi"))
     parser.add_argument("--provider", default=os.environ.get("AW_PROVIDER", "commandcode"))
     parser.add_argument("--model", default=os.environ.get("AW_MODEL", "deepseek/deepseek-v4.1-flash"))
-    parser.add_argument("--thinking", default=os.environ.get("AW_THINKING", "low"))
+    parser.add_argument("--thinking", default=os.environ.get("AW_THINKING", "off"))
     parser.add_argument("--agents", default=DEFAULT_AGENTS,
                         help="список AgentNN через запятую; по умолчанию Agent01..Agent08")
     parser.add_argument("--turns", type=int, default=0, help="0 = бесконечно")
     parser.add_argument("--interval", type=float, default=float(os.environ.get("AW_INTERVAL", "20")))
     parser.add_argument("--turn-timeout", type=int, default=int(os.environ.get("AW_TURN_TIMEOUT", "120")))
-    parser.add_argument("--session-reset-every", type=int, default=int(os.environ.get("AW_SESSION_RESET_EVERY", "50")))
+    parser.add_argument("--session-reset-every", type=int, default=int(os.environ.get("AW_SESSION_RESET_EVERY", "0")))
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--brief", default=None)
     parser.add_argument("--prompts-dir", default=None,
                         help="каталог промтов legacy (prompts/ с base.md) для Agent01-08")
     parser.add_argument("--prompts6-dir", default=None,
                         help="каталог промтов6 (prompts6/ с base6.md) для Agent09-14; env AW_PROMPTS6_DIR")
+    parser.add_argument("--prompts-unified-dir", default=None,
+                        help="каталог unified-промтов (prompts_unified/ с base.md+teams/) для 6+6; env AW_PROMPTS_UNIFIED_DIR")
     parser.add_argument("--api-key", action="append", default=[], metavar="KEY",
                         help="ключ CommandCode (можно несколько раз или через запятую); "
                              "добавляется к AW_COMMANDCODE_KEYS / AW_KEYS_FILE / <root>/secrets/commandcode_keys")
@@ -478,7 +562,7 @@ def run_self_test() -> int:
     }
     expected_legacy = {
         "Agent01": "leader", "Agent02": "builder", "Agent03": "smith", "Agent04": "warrior",
-        "Agent05": "leader", "Agent06": "builder", "Agent07": "smith", "Agent08": "warrior",
+        "Agent05": "warrior", "Agent06": "warrior", "Agent07": "smith", "Agent08": "warrior",
     }
     for name, role_key in expected_six.items():
         info = AGENTS.get(name)
@@ -492,14 +576,15 @@ def run_self_test() -> int:
         if info is not None:
             check(info[3] == role_key, f"{name}: role_key изменён")
     check(SIX_AGENTS == frozenset(expected_six), "SIX_AGENTS != Agent09..Agent14")
-    check(DEFAULT_AGENTS == ",".join(expected_legacy), "default --agents изменён (ожидается Agent01..Agent08)")
+    check(DEFAULT_AGENTS == ",".join(f"Agent{n:02d}" for n in range(1, 7)), "default --agents изменён (ожидается Agent01..Agent06)")
 
     parser = build_parser()
     defaults = parser.parse_args([])
-    check(defaults.agents == DEFAULT_AGENTS, "--agents по умолчанию не Agent01..Agent08")
+    check(defaults.agents == DEFAULT_AGENTS, "--agents по умолчанию не Agent01..Agent06")
     selected = parser.parse_args(["--agents", ",".join(expected_six)])
     names = [n.strip() for n in selected.agents.split(",") if n.strip()]
     check(names == list(expected_six), "--agents Agent09..Agent14 не парсится")
+    check(ROSTER_6V6 == frozenset(list(expected_six) + [f"Agent{n:02d}" for n in range(1, 7)]), "ROSTER_6V6")
     parsed_keys = parser.parse_args(["--api-key", "k1", "--api-key", "k2,k3"])
     check(parsed_keys.api_key == ["k1", "k2,k3"], "--api-key должен принимать несколько значений")
 
@@ -520,6 +605,21 @@ def run_self_test() -> int:
             check("Волки" in prompt and "Agent09–Agent14" in prompt, f"{name}: в промт не попал base6.md")
             check(brief_text[:80].strip() in prompt, f"{name}: в промт не попал бриф")
             check("Agent01–04" not in prompt, f"{name}: в промт попал legacy base.md")
+    unified = repo / "prompts_unified"
+    unified_brief = unified / "brief.md"
+    check(is_unified_prompt_dir(unified), "prompts_unified не распознан")
+    check(resolve_unified_dir(None, repo, None) == unified, "resolve_unified_dir")
+    for name in sorted(ROSTER_6V6):
+        role_key = AGENTS[name][3]
+        label = AGENTS[name][1]
+        missing = missing_prompt_files(unified, name, role_key, unified_brief, six=name in SIX_AGENTS)
+        check(not missing, f"{name}: нет unified файлов: {[str(p) for p in missing]}")
+        if not missing:
+            prompt = build_system_prompt(unified, name, label, role_key, unified_brief, six=name in SIX_AGENTS)
+            check("{TEAM}" not in prompt and "{ENEMIES}" not in prompt, f"{name}: не заменены unified-плейсхолдеры")
+            check(f"**{name}**" in prompt, f"{name}: в промт не попал agents/{name}.md")
+            check(label in prompt and "Волки" in prompt, f"{name}: в промт не попал label/команда")
+            check("Приоритеты" in prompt, f"{name}: в промт не попала доктрина")
     for name in ("Agent01", "Agent05"):
         role_key = AGENTS[name][3]
         label = AGENTS[name][1]
@@ -530,13 +630,14 @@ def run_self_test() -> int:
             check("из племени **{Волки|Вороны}**" not in prompt, f"{name}: не заменён legacy плейсхолдер")
             check(f"из племени **{label}**" in prompt, f"{name}: племя {label} не подставлено в base.md")
             check(f"**{name}**" in prompt, f"{name}: в промт не попал agents/{name}.md")
-            check("Agent09–Agent14" not in prompt, f"{name}: в legacy промт попал base6.md")
+            check("быстрый промт" not in prompt, f"{name}: в legacy промт попал base6.md")
+            check("Agent01–Agent06" in prompt, f"{name}: в legacy промт не попал состав 6+6")
 
     if errors:
         for error in errors:
             print(f"self-test FAIL: {error}", file=sys.stderr)
         return 1
-    print("agent-loop self-test OK: 6+8 agents, prompts6/prompts, sockets agent09..14.sock, pi/*-proj")
+    print("agent-loop self-test OK: unified 6+6 (Agent01-06/09-14), prompts6/prompts fallback, sockets agent09..14.sock, pi/*-proj")
     return 0
 
 
@@ -551,6 +652,7 @@ def main() -> int:
     legacy_prompts_explicit = args.prompts_dir or os.environ.get("AW_PROMPTS_DIR")
     args.prompts_dir = legacy_prompts_explicit or str(root / "prompts")
     args.prompts6_explicit = args.prompts6_dir or os.environ.get("AW_PROMPTS6_DIR") or None
+    unified_explicit = args.prompts_unified_dir or os.environ.get("AW_PROMPTS_UNIFIED_DIR") or None
     names = [n.strip() for n in args.agents.split(",") if n.strip()]
     unknown = [n for n in names if n not in AGENTS]
     if unknown:
@@ -559,10 +661,23 @@ def main() -> int:
     if not names:
         print("agent-loop: пустой список --agents", file=sys.stderr)
         return 2
-    six_names = [n for n in names if n in SIX_AGENTS]
-    legacy_names = [n for n in names if n not in SIX_AGENTS]
+    unified_dir = resolve_unified_dir(unified_explicit, root, legacy_prompts_explicit)
+    args.unified_dir = str(unified_dir) if unified_dir else None
+    args.brief_unified = str(resolve_unified_brief(root)) if unified_dir else None
+    unified_names = [n for n in names if unified_dir and n in ROSTER_6V6]
+    non_unified = [n for n in names if n not in unified_names]
+    six_names = [n for n in non_unified if n in SIX_AGENTS]
+    legacy_names = [n for n in non_unified if n not in SIX_AGENTS]
     args.brief_legacy = str(resolve_brief(args.brief, root, six=False)) if legacy_names else None
     args.brief_six = str(resolve_brief(args.brief, root, six=True)) if six_names else None
+    for name in unified_names:
+        role_key = AGENTS[name][3]
+        missing = missing_prompt_files(Path(args.unified_dir), name, role_key,
+                                       Path(args.brief_unified), six=name in SIX_AGENTS)
+        if missing:
+            print(f"agent-loop: {name}: не найдены unified-файлы промтов: {[str(p) for p in missing]}",
+                  file=sys.stderr)
+            return 2
     if six_names:
         args.prompts6_dir = str(resolve_prompts6_dir(args.prompts6_explicit, root, legacy_prompts_explicit))
         for name in six_names:

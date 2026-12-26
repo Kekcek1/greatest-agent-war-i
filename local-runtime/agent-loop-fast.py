@@ -1245,7 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--startup-timeout", type=float, default=float(os.environ.get("AW_STARTUP_TIMEOUT", "25")))
     parser.add_argument("--start-stagger", type=float, default=float(os.environ.get("AW_START_STAGGER", "0.4")))
     parser.add_argument("--session-reset-every", type=int,
-                        default=int(os.environ.get("AW_SESSION_RESET_EVERY", "12")))
+                        default=int(os.environ.get("AW_SESSION_RESET_EVERY", "0")))
     parser.add_argument("--round-limit", type=int, default=int(os.environ.get("AW_ROUND_LIMIT", "1")),
                         help="1 = abort после первого раунда с tool-call; 0 = ждать полного agent_settled")
     parser.add_argument("--prefetch", type=int, default=int(os.environ.get("AW_PREFETCH", "1")))

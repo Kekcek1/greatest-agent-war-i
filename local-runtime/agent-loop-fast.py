@@ -52,6 +52,13 @@ ALLOWED_TOOLS = [
     "stop", "chat", "wait", "wait_for", "close",
 ]
 MACRO_TOOL_NAMES = ("macro_chop_tree", "macro_craft", "macro_make_basic_tools")
+FOOD_PRIORITY = (
+    "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
+    "cooked_cod", "cooked_salmon", "bread", "baked_potato", "golden_carrot",
+    "apple", "carrot", "beetroot", "melon_slice", "sweet_berries", "cookie",
+    "pumpkin_pie", "dried_kelp", "beef", "porkchop", "mutton", "chicken",
+    "cod", "salmon", "potato",
+)
 
 # Хосты/мобы из scripts/agent-macros.py (держим синхронно с ним).
 HOSTILE_TYPES = frozenset({
@@ -397,6 +404,35 @@ def fetch_game_snapshot(ctl: str, sock: str, args) -> dict:
     else:
         out["errors"]["messages"] = msg.get("error", "")
     return out
+
+
+def auto_eat_snapshot(ctl: str, sock: str, snap: dict, log, name: str) -> None:
+    """Авто-поедание при food≤6: select еды + use-item --hold 1.7 по свежему снимку."""
+    if not isinstance(snap, dict) or not snap.get("ok"):
+        return
+    state = snap.get("state") if isinstance(snap.get("state"), dict) else {}
+    if state.get("screen") != "playing":
+        return
+    player = state.get("player") if isinstance(state.get("player"), dict) else {}
+    food = player.get("food")
+    if not isinstance(food, (int, float)) or isinstance(food, bool) or food > 6:
+        return
+    inventory = snap.get("inventory") if isinstance(snap.get("inventory"), dict) else {}
+    counts = inventory.get("counts") if isinstance(inventory.get("counts"), dict) else {}
+    available: dict[str, int] = {}
+    for key, amount in counts.items():
+        if isinstance(key, str) and isinstance(amount, int) and amount > 0:
+            available[key.split(":")[-1]] = amount
+    choice = next((item for item in FOOD_PRIORITY if available.get(item, 0) > 0), None)
+    if choice is None:
+        return
+    selected = call_ctl(ctl, sock, ["select", choice], timeout=4.0)
+    if not selected["ok"]:
+        return
+    used = call_ctl(ctl, sock, ["use-item", "--hold", "1.7"], timeout=6.0)
+    if used["ok"]:
+        log.write(f"[{time.strftime('%H:%M:%S')}] {name} AUTO_EAT food={food:g} -> {choice}\n")
+        log.flush()
 
 
 def _entity_name(entity: dict) -> str:
@@ -1094,6 +1130,7 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
                     log_skip(reason)
                     stop.wait(args.skip_interval)
                     continue
+                auto_eat_snapshot(str(ctl), str(sock), snap, log, name)
             else:
                 snap = {"ok": True}
                 prefetch_ms = 0.0

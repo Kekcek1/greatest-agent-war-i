@@ -44,6 +44,14 @@ ALLOWED_TOOLS = [
     "use_item", "select", "attack", "hunt", "collect", "drop", "respawn",
     "stop", "chat", "wait", "wait_for", "close",
 ]
+MACRO_TOOL_NAMES = ["macro_chop_tree", "macro_craft", "macro_make_basic_tools"]
+FOOD_PRIORITY = (
+    "cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken",
+    "cooked_cod", "cooked_salmon", "bread", "baked_potato", "golden_carrot",
+    "apple", "carrot", "beetroot", "melon_slice", "sweet_berries", "cookie",
+    "pumpkin_pie", "dried_kelp", "beef", "porkchop", "mutton", "chicken",
+    "cod", "salmon", "potato",
+)
 
 TURN_PROMPT = """Сейчас твой ход #{turn}. Фаза: {phase}. Кровати: Волки {bed_wolves}, Вороны {bed_ravens}.
 Осмотрись при необходимости (state/inventory/events/messages), сделай 1–3 полезных шага по своей цели и роли.
@@ -147,19 +155,36 @@ def agent_project_path(root: Path, name: str) -> Path:
     return root / "pi" / f"{name.lower()}-proj"
 
 
+def proxy_script(root: Path) -> Path | None:
+    for candidate in (
+        root / "scripts" / "agent-macros.py",
+        Path(__file__).resolve().parent / "agent-macros.py",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def setup_agent_dir(root: Path, name: str, ctl: Path, sock: Path) -> Path:
     proj = agent_project_path(root, name)
     (proj / ".pi").mkdir(parents=True, exist_ok=True)
-    cfg = {
-        "mcpServers": {
-            f"horizon_{name.lower()}": {
-                "command": str(ctl),
-                "args": ["--socket", str(sock), "mcp"],
-                "exposure": "direct",
-                "timeout": 30,
-            }
+    proxy = proxy_script(root)
+    if proxy is not None:
+        entry = {
+            "command": sys.executable,
+            "args": [str(proxy), "--ctl", str(ctl), "--socket", str(sock),
+                     "--allow-macros", "--agent", name],
+            "exposure": "direct",
+            "timeout": 30,
         }
-    }
+    else:
+        entry = {
+            "command": str(ctl),
+            "args": ["--socket", str(sock), "mcp"],
+            "exposure": "direct",
+            "timeout": 30,
+        }
+    cfg = {"mcpServers": {f"horizon_{name.lower()}": entry}}
     (proj / ".pi" / "mcp.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
     return proj
 
@@ -359,11 +384,48 @@ def rotate_log(path: Path, max_bytes: int = 2 * 1024 * 1024) -> None:
         pass
 
 
+def auto_eat_if_needed(ctl: str, sock: str, log) -> None:
+    def call(argv: list[str], timeout: float = 4.0) -> dict | None:
+        try:
+            proc = subprocess.run([ctl, "--socket", sock, *argv], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout, check=False)
+            if proc.returncode != 0:
+                return None
+            data = json.loads((proc.stdout or "").strip() or "null")
+            return data if isinstance(data, dict) and not data.get("error") else None
+        except Exception:
+            return None
+    state = call(["state"])
+    if not isinstance(state, dict) or state.get("screen") != "playing":
+        return
+    player = state.get("player") if isinstance(state.get("player"), dict) else {}
+    food = player.get("food")
+    if not isinstance(food, (int, float)) or isinstance(food, bool) or food > 6:
+        return
+    inv = call(["inventory"])
+    counts = inv.get("counts") if isinstance(inv, dict) and isinstance(inv.get("counts"), dict) else {}
+    available: dict[str, int] = {}
+    for key, amount in counts.items():
+        if isinstance(key, str) and isinstance(amount, int) and amount > 0:
+            available[key.split(":")[-1]] = amount
+    choice = next((item for item in FOOD_PRIORITY if available.get(item, 0) > 0), None)
+    if choice is None:
+        return
+    selected = call(["select", choice])
+    if selected is None:
+        return
+    used = call(["use-item", "--hold", "1.7"], timeout=6.0)
+    if used is not None:
+        log.write(f"[{time.strftime('%H:%M:%S')}] auto-eat: food={food:g} -> {choice}\n")
+        log.flush()
+
+
 def run_turn(name: str, cfg: dict, args, system_prompt: str, prompt: str, api_key: str,
              log, secrets: list[str]) -> None:
     proj = Path(cfg["proj"])
     server = f"horizon_{name.lower()}"
-    tools = ",".join(f"mcp__{server}__{t}" for t in ALLOWED_TOOLS)
+    tool_names = ALLOWED_TOOLS + (MACRO_TOOL_NAMES if cfg.get("macros") else [])
+    tools = ",".join(f"mcp__{server}__{t}" for t in tool_names)
     session_dir = Path(cfg["session_dir"])
     session_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -436,6 +498,7 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
         "provider": args.provider,
         "model": args.model,
         "proj": str(proj),
+        "macros": proxy_script(root) is not None,
         "session_dir": str(state_dir / "pi-sessions" / name),
     }
     log_path = state_dir / "agent-logs" / f"{name}.log"
@@ -477,6 +540,7 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
                             item.unlink(missing_ok=True)
                 except Exception:
                     pass
+            auto_eat_if_needed(str(ctl), str(sock), log)
             st = load_phase(state_dir)
             beds = st.get("bed_pos") or {}
             prompt = TURN_PROMPT.format(

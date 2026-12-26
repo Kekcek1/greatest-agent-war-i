@@ -14,6 +14,7 @@
 - После первого раунда с tool-call ход завершается (`abort`), лишний раунд отчёта не ждём.
 - Приоритетные параметры (`env.sh`): `AW_INTERVAL=0.5`, `AW_TURN_TIMEOUT=110`, `AW_SESSION_RESET_EVERY=6`, `AW_ROUND_LIMIT=1`, `AW_PREFETCH=1`, `AW_MACROS=1`, `AW_MACRO_RADIUS=24`, `AW_MACRO_BUDGET=75`, `AW_MACRO_TIMEOUT=90`, `AW_MCP_TIMEOUT=95`, `AW_STARTUP_TIMEOUT=25`, `AW_START_STAGGER=0.4`, `AW_SKIP_INTERVAL=1.0`, `AW_NO_ACTION_INTERVAL=2.0`, `AW_ENTITIES_RADIUS=16`, `AW_GAME_CHAT_LIMIT=4`, `AW_GAME_CHAT_WIDTH=140`, `AW_PREFETCH_TIMEOUT=4`.
 - После failed tool — короткий feedback в следующем ходу; повтор проваленных `goto/place/break/hunt/attack/select`-целей ограничен.
+- Unified-loader: при `--prompts6-dir <repo>/prompts_unified` авто-детект `base.md` + `teams/` + `roles/` + `agents/`, подстановка `{TEAM}`/`{ALLIES}`/`{ENEMIES}`/`{DEFENDER}` во всех файлах и добавление team-overlay; `--brief` при отсутствии `prompts_unified/brief.md` падает на `prompts6/speed/brief.md`. Покрыто self-test.
 - Ключи берутся только из env/secrets, в промты/репо не попадают.
 
 ## Макросы (`scripts/agent-macros.py`)

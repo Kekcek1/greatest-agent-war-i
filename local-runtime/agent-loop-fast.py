@@ -7,7 +7,8 @@
 - клиент, который не в игре (нет сокета / title / loading), не жжёт LLM-ход;
 - MCP-прокси `agent-macros.py --allow-macros` (macro_chop_tree/macro_craft/macro_make_basic_tools);
 - после первого раунда с tool-call ход завершается (`abort`), лишний LLM-раунд «отчёта» не ждём;
-- компактные промты `prompts6/speed/` (подключаются через --prompts6-dir/--brief).
+- компактные промты `prompts6/speed/` (подключаются через --prompts6-dir/--brief);
+- авто-детект unified-шаблона `prompts_unified/` (base.md + teams/ + roles/ + agents/): плейсхолдеры {TEAM}/{ALLIES}/{ENEMIES}/{DEFENDER} и team-overlay.
 """
 from __future__ import annotations
 
@@ -177,26 +178,67 @@ def agent_project_path(root: Path, name: str) -> Path:
     return root / "pi" / f"{name.lower()}-proj"
 
 
+def is_unified_prompt_dir(prompts_dir: Path) -> bool:
+    return (
+        (prompts_dir / "base.md").is_file()
+        and (prompts_dir / "teams").is_dir()
+        and (prompts_dir / "roles").is_dir()
+        and (prompts_dir / "agents").is_dir()
+    )
+
+
+def unified_team_info(name: str) -> tuple[str, str, str, str, str]:
+    """team_key, team_label, allies, enemies, defender для prompts_unified/."""
+    if name in SIX_AGENTS or name >= "Agent09":
+        return "wolves", "Волки", "Agent09–Agent14", "Agent01–Agent06", "Agent14"
+    return "ravens", "Вороны", "Agent01–Agent06", "Agent09–Agent14", "Agent05"
+
+
 def prompt_layout(prompts_dir: Path, name: str, six: bool = False) -> tuple[Path, Path, Path]:
+    if six and is_unified_prompt_dir(prompts_dir):
+        return prompts_dir / "base.md", prompts_dir / "roles", prompts_dir / "agents"
     if six:
         return prompts_dir / "base6.md", prompts_dir / "roles6", prompts_dir / "agents6"
     return prompts_dir / "base.md", prompts_dir / "roles", prompts_dir / "agents"
+
+
+def fill_unified_placeholders(text: str, name: str) -> str:
+    _team_key, base_team, allies, enemies, defender = unified_team_info(name)
+    return (text
+            .replace("{TEAM}", base_team)
+            .replace("{ALLIES}", allies)
+            .replace("{ENEMIES}", enemies)
+            .replace("{DEFENDER}", defender))
 
 
 def build_system_prompt(prompts_dir: Path, name: str, team_label: str, role_key: str,
                         brief_path: Path, six: bool = False) -> str:
     parts: list[str] = []
     base_path, roles_dir, agents_dir = prompt_layout(prompts_dir, name, six=six)
+    unified = six and is_unified_prompt_dir(prompts_dir)
     if base_path.is_file():
-        parts.append(base_path.read_text(encoding="utf-8").replace("{Волки|Вороны}", team_label))
+        base_text = base_path.read_text(encoding="utf-8")
+        if unified:
+            base_text = fill_unified_placeholders(base_text, name)
+        else:
+            base_text = base_text.replace("{Волки|Вороны}", team_label)
+        parts.append(base_text)
+    if unified:
+        team_key = unified_team_info(name)[0]
+        team_file = prompts_dir / "teams" / f"{team_key}.md"
+        if team_file.is_file():
+            parts.append(fill_unified_placeholders(team_file.read_text(encoding="utf-8"), name))
     role = roles_dir / f"{role_key}.md"
     if role.is_file():
-        parts.append(role.read_text(encoding="utf-8"))
+        role_text = role.read_text(encoding="utf-8")
+        parts.append(fill_unified_placeholders(role_text, name) if unified else role_text)
     agent = agents_dir / f"{name}.md"
     if agent.is_file():
-        parts.append(agent.read_text(encoding="utf-8"))
+        agent_text = agent.read_text(encoding="utf-8")
+        parts.append(fill_unified_placeholders(agent_text, name) if unified else agent_text)
     if brief_path.is_file():
-        parts.append(brief_path.read_text(encoding="utf-8"))
+        brief_text = brief_path.read_text(encoding="utf-8")
+        parts.append(fill_unified_placeholders(brief_text, name) if unified else brief_text)
     prompt = "\n\n".join(parts)
     if "macro_chop_tree" not in prompt:
         prompt += (
@@ -211,6 +253,9 @@ def missing_prompt_files(prompts_dir: Path, name: str, role_key: str, brief_path
                          six: bool = False) -> list[Path]:
     base_path, roles_dir, agents_dir = prompt_layout(prompts_dir, name, six=six)
     required = [base_path, roles_dir / f"{role_key}.md", agents_dir / f"{name}.md"]
+    if six and is_unified_prompt_dir(prompts_dir):
+        team_key = unified_team_info(name)[0]
+        required.append(prompts_dir / "teams" / f"{team_key}.md")
     if brief_path is not None:
         required.append(brief_path)
     return [path for path in required if not path.is_file()]
@@ -241,8 +286,10 @@ def resolve_brief(explicit: str | None, root: Path, *, six: bool = False) -> Pat
         candidates.append(Path(explicit))
     elif six:
         candidates.extend([
+            root / "prompts_unified" / "brief.md",
             root / "prompts6" / "speed" / "brief.md",
             root / "docs" / "horizon" / "agents-brief.md",
+            Path(__file__).resolve().parent.parent / "prompts_unified" / "brief.md",
             Path(__file__).resolve().parent.parent / "prompts6" / "speed" / "brief.md",
             Path(__file__).resolve().parent.parent / "docs" / "horizon" / "agents-brief.md",
         ])
@@ -1316,8 +1363,25 @@ def run_self_test() -> int:
     check("Ход #1" in prompt and "кровать" not in prompt.splitlines()[0].lower() or "Вороны [10,70,20]" in prompt, "turn prompt beds")
     check("НЕ вызывай state" in prompt or "НЕ вызывай state/inventory" in prompt, "turn prompt no-state rule")
     check("ПРЕДЫДУЩИЙ ВЫЗОВ" in prompt and "place" in prompt, "turn prompt feedback")
-    # load_phase на временном каталоге
+    # unified-шаблон: авто-детект + подстановка плейсхолдеров + team overlay
     import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        ud = Path(td) / "prompts_unified"
+        (ud / "teams").mkdir(parents=True)
+        (ud / "roles").mkdir()
+        (ud / "agents").mkdir()
+        (ud / "base.md").write_text("# {TEAM}\nAllies: {ALLIES}\nEnemies: {ENEMIES}\nDefender: {DEFENDER}\n", encoding="utf-8")
+        (ud / "teams" / "wolves.md").write_text("# Wolves overlay\n", encoding="utf-8")
+        (ud / "roles" / "warrior.md").write_text("warrior macro_chop_tree", encoding="utf-8")
+        (ud / "agents" / "Agent14.md").write_text("# Agent14 defender\n", encoding="utf-8")
+        check(is_unified_prompt_dir(ud), "unified detect")
+        check(not missing_prompt_files(ud, "Agent14", "warrior", None, six=True), "unified missing files")
+        usp = build_system_prompt(ud, "Agent14", "Волки", "warrior", Path(""), six=True)
+        check("# Волки" in usp and "Agent09–Agent14" in usp and "Agent01–Agent06" in usp
+              and "Agent14" in usp and "# Wolves overlay" in usp, f"unified prompt: {usp[:120]}")
+        check("{TEAM}" not in usp and "{ALLIES}" not in usp and "{ENEMIES}" not in usp
+              and "{DEFENDER}" not in usp, "unified placeholders left")
+    # load_phase на временном каталоге
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "agents-status.json"
         p.write_text(json.dumps({"phase": "war", "bed_pos": {"wolves": [1, 2, 3], "ravens": [4, 5, 6]}}), encoding="utf-8")

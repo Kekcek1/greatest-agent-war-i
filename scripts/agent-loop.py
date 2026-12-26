@@ -14,14 +14,14 @@ import time
 from pathlib import Path
 
 AGENTS: dict[str, tuple[str, str, str, str]] = {
-    # Agent01-Agent08: прежняя раскладка 4+4 (сторона B / legacy-рантайм);
-    # пути промтов: prompts/base.md + prompts/roles/<role>.md + prompts/agents/<AgentNN>.md.
-    "Agent01": ("wolves", "Волки", "вождь племени", "leader"),
-    "Agent02": ("wolves", "Волки", "зодчий/строитель", "builder"),
-    "Agent03": ("wolves", "Волки", "рудокоп-кузнец", "smith"),
-    "Agent04": ("wolves", "Волки", "воин-разведчик", "warrior"),
-    "Agent05": ("ravens", "Вороны", "вождь племени", "leader"),
-    "Agent06": ("ravens", "Вороны", "зодчий/строитель", "builder"),
+    # 6+6: Agent01-Agent06 — Вороны (наша сторона), Agent09-Agent14 — Волки (сторона Ai Hub).
+    # Agent07/Agent08 вне состава 6+6.
+    "Agent01": ("ravens", "Вороны", "вождь племени", "leader"),
+    "Agent02": ("ravens", "Вороны", "зодчий/строитель", "builder"),
+    "Agent03": ("ravens", "Вороны", "рудокоп-кузнец", "smith"),
+    "Agent04": ("ravens", "Вороны", "воин-разведчик", "warrior"),
+    "Agent05": ("ravens", "Вороны", "воин-разведчик", "warrior"),
+    "Agent06": ("ravens", "Вороны", "воин-разведчик", "warrior"),
     "Agent07": ("ravens", "Вороны", "рудокоп-кузнец", "smith"),
     "Agent08": ("ravens", "Вороны", "воин-разведчик", "warrior"),
     # Agent09-Agent14: наша сторона A (Ai Hub), 6 агентов Волки, промты prompts6/.

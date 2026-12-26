@@ -15,11 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mod_api::{
     self, BlockChangeCause, BlockChangedByEvent, BlockIgniteEvent, Capability, ENTITY_ITEMS,
-    EntityPlaceEvent, Flow, Holder, Hooks, Host, HostSide, HostTransaction, Identifier,
+    EntityPlaceEvent, Flow, Holder, Hooks, Host, HostSide, HostTransaction, ITEMS, Identifier,
     InteractionResult, ItemResource, ItemStack, LevelHost, LevelRandomHost, LevelRef,
     LivingIncomingDamageEvent, PlayerDiedEvent, PlayerLeavingEvent, PlayerLoggedInEvent,
     PlayerRespawnedEvent, Recipe, RecipeInput, RecipeMatch, ResourceHandler, RightClickItemEvent,
     ServerChatEvent, ServerHost, Text, TntPrimedEvent, UseItemOnBlockEvent, UsePhase,
+    move_resources,
 };
 
 const MAX_CRAFTS: u32 = 64;
@@ -28,6 +29,8 @@ const WORKBENCH_RADIUS: f64 = 4.0;
 const RULE_WINDOW_MS: u128 = 600_000;
 const LAVA_LIMIT: usize = 8;
 const FIRE_LIMIT: usize = 16;
+const STORAGE_RADIUS: i32 = 4;
+const STORAGE_MAX: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RuleAction {
@@ -59,6 +62,8 @@ impl RuleAction {
 }
 
 type RuleTimes = HashMap<(u128, RuleAction), Vec<u128>>;
+type ItemCapability = Capability<dyn ResourceHandler<ItemResource>>;
+type StorageCandidate = (f64, [i32; 3], ItemCapability);
 
 #[derive(Default)]
 struct AgentWarCore;
@@ -180,6 +185,53 @@ fn tribe_of_agent(name: &str) -> Option<u8> {
         "Agent01" | "Agent02" | "Agent03" | "Agent04" | "Agent05" | "Agent06" => Some(1),
         _ => None,
     }
+}
+
+const WOLVES: [&str; 6] = [
+    "Agent09", "Agent10", "Agent11", "Agent12", "Agent13", "Agent14",
+];
+const RAVENS: [&str; 6] = [
+    "Agent01", "Agent02", "Agent03", "Agent04", "Agent05", "Agent06",
+];
+
+fn team_label(tribe: u8) -> &'static str {
+    match tribe {
+        0 => "Волки",
+        1 => "Вороны",
+        _ => "вне состава",
+    }
+}
+
+fn team_members(tribe: u8) -> &'static [&'static str] {
+    match tribe {
+        0 => &WOLVES,
+        1 => &RAVENS,
+        _ => &[],
+    }
+}
+
+fn command_args<'a>(raw: &'a str, command: &str) -> Option<&'a str> {
+    let trimmed = raw.trim_start();
+    let rest = trimmed.strip_prefix(command)?;
+    (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace)).then(|| rest.trim())
+}
+
+fn handle_team_command(username: &str, args: &str) -> String {
+    const PREFIX: &str = "[team]";
+    if !is_agent_name(username) {
+        return format!("{PREFIX} only agent players (AgentNN) can use team commands");
+    }
+    if !args.is_empty() {
+        return format!("{PREFIX} usage: !team");
+    }
+    let Some(tribe) = tribe_of_agent(username) else {
+        return format!("{PREFIX} {username} не входит в состав 6v6");
+    };
+    format!(
+        "{PREFIX} {}: {}",
+        team_label(tribe),
+        team_members(tribe).join(", ")
+    )
 }
 
 fn tribe_of_player(uuid: u128) -> Option<u8> {
@@ -518,6 +570,158 @@ fn execute_craft(
     })
 }
 
+fn nearest_storage(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    player_pos: [f64; 3],
+) -> Option<([i32; 3], ItemCapability)> {
+    let base = [
+        player_pos[0].floor() as i32,
+        player_pos[1].floor() as i32,
+        player_pos[2].floor() as i32,
+    ];
+    let mut best: Option<StorageCandidate> = None;
+    for dx in -STORAGE_RADIUS..=STORAGE_RADIUS {
+        for dy in -2..=2 {
+            for dz in -STORAGE_RADIUS..=STORAGE_RADIUS {
+                let pos = [base[0] + dx, base[1] + dy, base[2] + dz];
+                let center = [
+                    pos[0] as f64 + 0.5,
+                    pos[1] as f64 + 0.5,
+                    pos[2] as f64 + 0.5,
+                ];
+                let distance_sq = (center[0] - player_pos[0]).powi(2)
+                    + (center[1] - player_pos[1]).powi(2)
+                    + (center[2] - player_pos[2]).powi(2);
+                if distance_sq > f64::from(STORAGE_RADIUS).powi(2) {
+                    continue;
+                }
+                let Some(block) = level.block(&*host, pos) else {
+                    continue;
+                };
+                let id = block.id(&*host);
+                if id != "minecraft:chest" && id != "minecraft:barrel" {
+                    continue;
+                }
+                let Some(items) = level.capability(host, &ITEMS, pos, None) else {
+                    continue;
+                };
+                let better = best.as_ref().is_none_or(|current| distance_sq < current.0);
+                if better {
+                    best = Some((distance_sq, pos, items));
+                }
+            }
+        }
+    }
+    best.map(|(_, pos, items)| (pos, items))
+}
+
+fn handle_storage_command(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    username: &str,
+    args: &str,
+    deposit: bool,
+) -> String {
+    const PREFIX: &str = "[storage]";
+    if !is_agent_name(username) {
+        return format!("{PREFIX} only agent players (AgentNN) can use storage commands");
+    }
+    let mut parts = args.split_whitespace();
+    let Some(item_arg) = parts.next() else {
+        return format!(
+            "{PREFIX} usage: !{} <item> [count]",
+            if deposit { "deposit" } else { "take" }
+        );
+    };
+    let count = match parts.next() {
+        None => 1,
+        Some(value) => match value.parse::<u32>() {
+            Ok(0) | Err(_) => {
+                return format!("{PREFIX} count must be a number from 1 to {STORAGE_MAX}");
+            }
+            Ok(value) if value > STORAGE_MAX => {
+                return format!("{PREFIX} too many: at most {STORAGE_MAX} items at once");
+            }
+            Ok(value) => value,
+        },
+    };
+    if parts.next().is_some() {
+        return format!(
+            "{PREFIX} usage: !{} <item> [count]",
+            if deposit { "deposit" } else { "take" }
+        );
+    }
+    let lowered = item_arg.to_ascii_lowercase();
+    let item_id_text = if lowered.contains(':') {
+        lowered
+    } else {
+        format!("minecraft:{lowered}")
+    };
+    let Ok(item_id) = Identifier::parse(&item_id_text) else {
+        return format!("{PREFIX} unknown item: {item_arg}");
+    };
+    let Some(item_key) = host.item_key(&item_id) else {
+        return format!("{PREFIX} unknown item: {item_arg}");
+    };
+    let Some(player) = host.player(uuid) else {
+        return format!("{PREFIX} player not found");
+    };
+    let Some(level) = player.level(&*host) else {
+        return format!("{PREFIX} cannot find your level");
+    };
+    let Some(player_pos) = player.entity().position(&*host) else {
+        return format!("{PREFIX} cannot determine your position");
+    };
+    let Some(player_items) = player.entity().capability(host, &ENTITY_ITEMS, ()) else {
+        return format!("{PREFIX} cannot access your inventory");
+    };
+    let Some((storage_pos, storage_items)) = nearest_storage(host, level, player_pos) else {
+        return format!("{PREFIX} no chest or barrel within {STORAGE_RADIUS} blocks");
+    };
+    let (source, target) = if deposit {
+        (&player_items, &storage_items)
+    } else {
+        (&storage_items, &player_items)
+    };
+    let moved = match host.transaction(|host, tx| {
+        move_resources(
+            host,
+            source,
+            target,
+            |resource| resource.item() == item_key,
+            count,
+            tx,
+        )
+        .map_err(|_| ())
+    }) {
+        Ok(value) => value,
+        Err(()) => return format!("{PREFIX} transfer failed; nothing moved"),
+    };
+    if moved == 0 {
+        return format!("{PREFIX} no matching item or no inventory space");
+    }
+    let direction = if deposit { "deposit" } else { "take" };
+    let item_text = item_id.to_string();
+    let pos = format!("[{},{},{}]", storage_pos[0], storage_pos[1], storage_pos[2]);
+    emit(
+        "storage_transfer",
+        Some(username),
+        &[
+            ("direction", js(direction)),
+            ("item", js(&item_text)),
+            ("count", moved.to_string()),
+            ("pos", pos.clone()),
+        ],
+    );
+    format!(
+        "{PREFIX} {}x {} {} at {pos}",
+        moved,
+        display_item_id(&item_id),
+        if deposit { "deposited" } else { "taken" }
+    )
+}
+
 fn handle_craft_command(
     host: &mut dyn ServerHost,
     uuid: u128,
@@ -709,9 +913,16 @@ impl Hooks for AgentWarCore {
         let raw_text = event.raw_text;
         let uuid = event.player;
         emit("chat", Some(username), &[("text", js(raw_text))]);
-        if let Some(rest) = raw_text.trim_start().strip_prefix("!craft")
-            && (rest.is_empty() || rest.chars().next().is_some_and(|c| c.is_whitespace()))
-        {
+        if let Some(rest) = command_args(raw_text, "!team") {
+            let reply = handle_team_command(username, rest);
+            event.replies.push(Text::literal(reply));
+        } else if let Some(rest) = command_args(raw_text, "!deposit") {
+            let reply = handle_storage_command(host, uuid, username, rest, true);
+            event.replies.push(Text::literal(reply));
+        } else if let Some(rest) = command_args(raw_text, "!take") {
+            let reply = handle_storage_command(host, uuid, username, rest, false);
+            event.replies.push(Text::literal(reply));
+        } else if let Some(rest) = command_args(raw_text, "!craft") {
             let reply = handle_craft_command(host, uuid, username, rest.trim());
             event.replies.push(Text::literal(reply));
         }
@@ -1041,6 +1252,17 @@ mod tests {
         for name in ["Agent07", "Agent08", "Agent00", "Agent15", "Zombie", ""] {
             assert_eq!(tribe_of_agent(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn team_command_reports_only_the_agent_roster() {
+        assert_eq!(command_args("  !team  ", "!team"), Some(""));
+        assert_eq!(command_args("!teamwork", "!team"), None);
+        let reply = handle_team_command("Agent09", "");
+        assert!(reply.contains("Волки"));
+        assert!(reply.contains("Agent14"));
+        assert!(!reply.contains("Agent01"));
+        assert!(handle_team_command("Agent07", "").contains("не входит"));
     }
 
     #[test]

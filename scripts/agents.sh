@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Запуск/остановка/статус 8 headless-клиентов Horizon (по одному сокету на агента).
+# Запуск/остановка/статус 6 headless-клиентов Horizon (по одному сокету на агента).
 # Использование: agents.sh start|stop|status|restart
 set -euo pipefail
 
@@ -11,7 +11,7 @@ CLIENT="$HORIZON_BIN/horizon-client"
 RESOURCES="${RESOURCES:-$HORIZON_BIN/.local/horizon-client/26.4.1}"
 SERVER_ADDR="${SERVER_ADDR:-localhost:25565}"
 RUN_DIR="${RUN_DIR:-$ROOT/tmp/aw-run}"
-AGENTS="${AGENTS:-Agent01 Agent02 Agent03 Agent04 Agent05 Agent06 Agent07 Agent08}"
+AGENTS="${AGENTS:-Agent01 Agent02 Agent03 Agent04 Agent05 Agent06}"
 
 AGENT_DIR="$RUN_DIR/agents"
 SOCK_DIR="$RUN_DIR/run"

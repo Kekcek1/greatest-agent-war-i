@@ -66,6 +66,8 @@ DEFAULT_CRAFT_WAIT_S = 6.0
 DEFAULT_MACRO_RADIUS = 24.0
 DEFAULT_DANGER_HEALTH = 8.0
 DEFAULT_DANGER_RADIUS = 8.0
+FAILED_TARGET_TTL_S = 90.0
+FAILED_TARGET_RETRY_S = 8.0
 
 # Базовые имена враждебных мобов (type из entities без namespace). Игроки/пассивные/дропы
 # сюда не входят: entities отдаёт их с kind=item/orb или type=minecraft:player.
@@ -165,6 +167,106 @@ class DangerAbort(Exception):
     def __init__(self, message: str, details: Optional[dict] = None):
         super().__init__(message)
         self.details = details or {}
+
+
+def _guarded_target(name: str, arguments: Any) -> Optional[tuple]:
+    """Return a stable key for actions that must not blindly repeat a failed target."""
+    if not isinstance(arguments, dict):
+        return None
+    if name in {"goto", "place", "break"}:
+        values = tuple(arguments.get(key) for key in ("x", "y", "z"))
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            return name, *(round(float(value), 3) for value in values)
+    if name in {"hunt", "attack"}:
+        value = arguments.get("id")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return name, int(value)
+    if name == "select":
+        value = arguments.get("slot")
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            return name, str(value).strip().lower()
+    return None
+
+
+def _reply_error_details(reply: dict) -> tuple[bool, str, str]:
+    """Extract tool error state without exposing the complete downstream reply."""
+    if not isinstance(reply, dict):
+        return True, "invalid downstream reply", "rpc"
+    if "error" in reply:
+        error = reply.get("error")
+        text = error.get("message") if isinstance(error, dict) else str(error)
+        return True, str(text or "rpc error"), "rpc"
+    result = reply.get("result")
+    if not isinstance(result, dict) or not result.get("isError"):
+        return False, "", ""
+    content = result.get("content")
+    text = "tool failed"
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                text = block["text"]
+                break
+    kind = ""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        text = str(data.get("error") or data.get("message") or text)
+        kind = str(data.get("kind") or data.get("stopped_reason") or "")
+    return True, text, kind
+
+
+class FailedTargetGate:
+    """Prevent immediate blind retries of the same failed action target.
+
+    This is deliberately small and process-local: a target may become valid later,
+    so entries expire instead of becoming a permanent policy. Connection/busy
+    failures get a short retry delay; state/geometry failures get the full TTL.
+    """
+
+    def __init__(self, ttl: float = FAILED_TARGET_TTL_S):
+        self.ttl = max(1.0, float(ttl))
+        self._failed: dict[tuple, tuple[float, str, str]] = {}
+
+    def _prune(self, now: float) -> None:
+        for key, (expires, _message, _kind) in list(self._failed.items()):
+            if expires <= now:
+                self._failed.pop(key, None)
+
+    def before(self, name: str, arguments: Any) -> Optional[dict]:
+        key = _guarded_target(name, arguments)
+        if key is None:
+            return None
+        now = time.monotonic()
+        self._prune(now)
+        item = self._failed.get(key)
+        if item is None:
+            return None
+        expires, message, kind = item
+        remaining = max(0.0, expires - now)
+        return {
+            "ok": False,
+            "error": "repeated_failed_target",
+            "message": f"do not repeat failed {name} target; choose a new target ({remaining:.0f}s cooldown)",
+            "previous_error": message[:240],
+            "kind": kind or "state",
+        }
+
+    def after(self, name: str, arguments: Any, reply: dict) -> None:
+        key = _guarded_target(name, arguments)
+        if key is None:
+            return
+        failed, message, kind = _reply_error_details(reply)
+        now = time.monotonic()
+        self._prune(now)
+        if not failed:
+            self._failed.pop(key, None)
+            return
+        short_kind = kind.lower()
+        delay = FAILED_TARGET_RETRY_S if any(word in short_kind or word in message.lower()
+                                             for word in ("connection", "busy", "timeout")) else self.ttl
+        self._failed[key] = (now + delay, message, kind)
 
 
 class ToolResult:
@@ -280,6 +382,10 @@ class Downstream:
             self.tracer.write(tool, started_perf, ok)
         except Exception:
             pass  # трасса никогда не должна ломать MCP-поток
+
+    def record_local_failure(self, tool: str) -> None:
+        """Record a locally rejected action without forwarding it downstream."""
+        self._trace(tool, time.perf_counter(), False)
 
     def _read_loop(self) -> None:
         try:
@@ -708,6 +814,17 @@ class MacroRunner:
         self._known_pos = pos
         return math.floor(pos[1]), ""
 
+    def _crafting_table_nearby(self) -> tuple[Optional[bool], str]:
+        """Check the actual world, not the inventory, for a usable workbench."""
+        fb = self._call("find_block", {"block": "crafting_table", "radius": 4}, cap=8)
+        if not fb.ok:
+            return None, fb.error or "find_block failed"
+        data = fb.data if isinstance(fb.data, dict) else {}
+        nearest = data.get("nearest")
+        if not isinstance(nearest, list):
+            return None, "find_block returned an unknown response"
+        return bool(nearest), ""
+
     # --- macro_chop_tree ---
     def _resolve_log_type(self, log_type: Optional[str], radius: int, errors: list[str]) -> Optional[str]:
         if log_type:
@@ -844,6 +961,13 @@ class MacroRunner:
                     if not g.ok:
                         failures += 1
                         errors.append(f"goto {list(pos)}: {g.error}")
+                        if failures >= 2 and logs == 0 and raw_log_type is None:
+                            fresh_type = self._resolve_log_type(None, find_radius, errors)
+                            if fresh_type and fresh_type != log_type:
+                                log_type = fresh_type
+                                summary["log_type"] = log_type
+                                attempted.clear()
+                                failures = 0
                         continue
                     if isinstance(g.data, dict):
                         arrived = _vec3(g.data.get("position"))
@@ -860,6 +984,13 @@ class MacroRunner:
                     if not la.ok:
                         failures += 1
                         errors.append(f"look_at {list(pos)}: {la.error}")
+                        if failures >= 2 and logs == 0 and raw_log_type is None:
+                            fresh_type = self._resolve_log_type(None, find_radius, errors)
+                            if fresh_type and fresh_type != log_type:
+                                log_type = fresh_type
+                                summary["log_type"] = log_type
+                                attempted.clear()
+                                failures = 0
                         continue
 
                     remaining = _now_remaining(self.deadline)
@@ -870,6 +1001,13 @@ class MacroRunner:
                     if not br.ok:
                         failures += 1
                         errors.append(f"break {list(pos)}: {br.error}")
+                        if failures >= 2 and logs == 0 and raw_log_type is None:
+                            fresh_type = self._resolve_log_type(None, find_radius, errors)
+                            if fresh_type and fresh_type != log_type:
+                                log_type = fresh_type
+                                summary["log_type"] = log_type
+                                attempted.clear()
+                                failures = 0
                         continue
 
                     logs += 1
@@ -1042,6 +1180,31 @@ class MacroRunner:
         results: list[dict] = []
         ok_all = True
         try:
+            nearby, table_error = self._crafting_table_nearby()
+            if nearby is None:
+                return {
+                    "ok": False,
+                    "results": [],
+                    "error": f"cannot verify crafting table: {table_error}",
+                    "stopped_reason": "table_check_failed",
+                }
+            if nearby:
+                if _count_of(counts, "crafting_table") > 0:
+                    results.append({"item": "crafting_table", "status": "already_have",
+                                    "count": _count_of(counts, "crafting_table")})
+                wanted = [item for item in wanted if item != "crafting_table"]
+            # A carried table is not a placed table. Do not burn a full LLM turn
+            # on a predictable 3x3 recipe failure; tell the agent to place it.
+            if not nearby and _count_of(counts, "crafting_table") > 0 and len(wanted) > 1:
+                if nearby is False:
+                    return {
+                        "ok": False,
+                        "results": [{"item": "crafting_table", "status": "already_have",
+                                     "count": _count_of(counts, "crafting_table")}],
+                        "error": "place crafting_table near you before crafting 3x3 tools",
+                        "stopped_reason": "needs_table_placement",
+                        "needs_table_placement": True,
+                    }
             for index, item in enumerate(wanted):
                 # Danger между шагами: перед каждым следующим крафтом.
                 self._check_danger()
@@ -1064,6 +1227,14 @@ class MacroRunner:
                         entry["kind"] = res["kind"]
                     ok_all = False
                 results.append(entry)
+                if item == "crafting_table" and res.get("ok") and index + 1 < len(wanted):
+                    return {
+                        "ok": False,
+                        "results": results,
+                        "error": "crafting_table crafted; place it near you before 3x3 tools",
+                        "stopped_reason": "needs_table_placement",
+                        "needs_table_placement": True,
+                    }
                 if not res.get("ok"):
                     for rest in wanted[index + 1:]:
                         if _count_of(counts, rest) > 0:
@@ -1120,6 +1291,7 @@ def run_proxy(downstream: Downstream, allow_macros: bool, call_timeout: float,
     runner = MacroRunner(downstream, budget=macro_budget, craft_wait=craft_wait,
                          macro_radius=macro_radius, danger_health=danger_health,
                          danger_radius=danger_radius)
+    failed_targets = FailedTargetGate()
     server_info: Optional[dict] = None
     try:
         for raw_line in sys.stdin:
@@ -1208,7 +1380,22 @@ def run_proxy(downstream: Downstream, allow_macros: bool, call_timeout: float,
                         result = _modern_frame(result, params, server_info)
                         _emit({"jsonrpc": "2.0", "id": mid, "result": result})
                     elif name in ALLOWED_TOOLS:
+                        arguments = params.get("arguments", {})
+                        blocked = failed_targets.before(name, arguments)
+                        if blocked is not None:
+                            downstream.record_local_failure(name)
+                            result = {
+                                "content": [{
+                                    "type": "text",
+                                    "text": json.dumps(blocked, ensure_ascii=False, separators=(",", ":")),
+                                }],
+                                "isError": True,
+                            }
+                            result = _modern_frame(result, params, server_info)
+                            _emit({"jsonrpc": "2.0", "id": mid, "result": result})
+                            continue
                         reply = downstream.forward_tool_call(msg, name, call_timeout)
+                        failed_targets.after(name, arguments, reply)
                         _emit(reply)
                     else:
                         _emit(_rpc_error(mid, -32602, f"Unknown tool {name}"))
@@ -1367,7 +1554,9 @@ def handle_call(name, args):
     if name == "find_block":
         block = args.get("block")
         nearest = []
-        if block == "oak_log":
+        if block == "crafting_table" and os.environ.get("FAKE_TABLE_NEAR") == "1":
+            nearest = [{"pos": [0, 64, 1], "distance": 1.0}]
+        elif block == "oak_log":
             kept = [p for p in world if p is not None]
             nearest = [{"pos": p, "distance": float(i + 1)} for i, p in enumerate(kept)]
         return text_result({"block": block, "count": len(nearest), "nearest": nearest})
@@ -1596,6 +1785,22 @@ class AgentMacrosTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.trace.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    def test_failed_target_gate_requires_a_new_target(self) -> None:
+        gate = FailedTargetGate(ttl=30)
+        args = {"x": 10, "y": 64, "z": 3}
+        failed = {
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": json.dumps({"error": "stuck", "kind": "state"})}],
+            }
+        }
+        gate.after("goto", args, failed)
+        blocked = gate.before("goto", args)
+        self.assertIsNotNone(blocked)
+        self.assertEqual(blocked["error"], "repeated_failed_target")
+        gate.after("goto", args, {"result": {"isError": False, "content": []}})
+        self.assertIsNone(gate.before("goto", args))
+
     def test_allowlist_matches_agent_loop(self) -> None:
         loop_path = Path(__file__).resolve().parent / "agent-loop.py"
         self.assertTrue(loop_path.is_file(), loop_path)
@@ -1738,7 +1943,9 @@ class AgentMacrosTests(unittest.TestCase):
         self.assertEqual(client.close(), 0)
 
     def test_macro_make_basic_tools(self) -> None:
-        client = self._client(allow_macros=True)
+        client = self._client(allow_macros=True,
+                              env={"FAKE_INV": json.dumps({"minecraft:crafting_table": 1}),
+                                   "FAKE_TABLE_NEAR": "1"})
         client.initialize()
         reply = client.call_tool("macro_make_basic_tools", {})
         summary, is_error = _tool_summary(reply)
@@ -1746,16 +1953,17 @@ class AgentMacrosTests(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertEqual([r["item"] for r in summary["results"]],
                          ["crafting_table", "wooden_pickaxe", "wooden_axe", "wooden_sword"])
-        self.assertTrue(all(r["status"] == "crafted" for r in summary["results"]))
+        self.assertEqual(summary["results"][0]["status"], "already_have")
+        self.assertTrue(all(r["status"] == "crafted" for r in summary["results"][1:]))
         chats = [e["args"].get("text", "") for e in self._trace_entries() if e["tool"] == "chat"]
-        self.assertEqual(chats, ["!craft crafting_table 1", "!craft wooden_pickaxe 1",
-                                 "!craft wooden_axe 1", "!craft wooden_sword 1"])
+        self.assertEqual(chats, ["!craft wooden_pickaxe 1", "!craft wooden_axe 1",
+                                 "!craft wooden_sword 1"])
         self.assertEqual(client.close(), 0)
 
     def test_macro_make_basic_tools_skips_owned_and_stops_on_failure(self) -> None:
         client = self._client(allow_macros=True,
                               env={"FAKE_INV": json.dumps({"minecraft:crafting_table": 1}),
-                                   "FAKE_MODE": "no_craft_reply"})
+                                   "FAKE_MODE": "no_craft_reply", "FAKE_TABLE_NEAR": "1"})
         client.initialize()
         # crafting_table уже есть -> пропускаем; wooden_pickaxe не получает ответ -> failed, остальные skipped.
         reply = client.call_tool("macro_make_basic_tools", {}, timeout=15)

@@ -8,7 +8,7 @@
 - **Верстак/печь/сундук:** `place X Y Z --item crafting_table` (нужна твёрдая грань), затем крафт; не открывай UI (`open_inventory`/`click_slot`/`interact` по верстаку/сундуку — headless «no renderer yet»).
 - **Ручные действия:** `goto X Y Z [--near R]` (≤24 блока за ход), `break X Y Z`, `place X Y Z [--item ITEM]`, `collect [RADIUS]`, `find_block BLOCK [RADIUS]`, `entities [RADIUS]`, `looking_at`, `select ITEM`, `use_item --hold 1.7`, `chat TEXT`, `chat "/teammsg ..."`, `stop`, `respawn`, `close`.
 - **Склад:** `chat "!deposit <item> [count]"` / `chat "!take <item> [count]"` — сундук/бочка в радиусе 4; избыток ресурсов сразу в сундук, не копи в инвентаре.
-- **Печь/еда:** `chat "!smelt <item> [count]"` — печь+уголь в радиусе 4; при food≤6 — `chat "!eat"` или `select` еды + `use_item --hold 1.7`.
+- **Печь/еда:** `chat "!smelt <item> [count]"` — печь+уголь в радиусе 4 (когда команда доступна); при food≤6 — `select` еды + `use_item --hold 1.7` (или `!eat`, когда доступна).
 - **Бой/война:** `entities 16` → `look_at_entity ID` → `attack` / `hunt ID`; своих не атакуй; HP≤8 — отход/еда; кровать врага — `goto` к `bed_pos` ≤24 блока → `break X Y Z` (оба блока).
 
 ## Рецепты и техдерево (выбирай по ситуации, не чеклист)

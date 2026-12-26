@@ -722,6 +722,265 @@ fn handle_storage_command(
     )
 }
 
+const SMELT_MAX: u32 = 64;
+const SMELT_PER_FUEL: u32 = 8;
+const FURNACE_RADIUS: f64 = 4.0;
+const FUEL_ITEMS: [&str; 2] = ["minecraft:coal", "minecraft:charcoal"];
+
+fn smelt_fuel_needed(crafts: u32) -> u32 {
+    crafts.div_ceil(SMELT_PER_FUEL)
+}
+
+fn furnace_near(host: &dyn Host, level: LevelRef, pos: [f64; 3]) -> bool {
+    let base = [
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    ];
+    let radius = FURNACE_RADIUS as i32;
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                let block_pos = [base[0] + dx, base[1] + dy, base[2] + dz];
+                let center = [
+                    block_pos[0] as f64 + 0.5,
+                    block_pos[1] as f64 + 0.5,
+                    block_pos[2] as f64 + 0.5,
+                ];
+                let dist_sq = (center[0] - pos[0]).powi(2)
+                    + (center[1] - pos[1]).powi(2)
+                    + (center[2] - pos[2]).powi(2);
+                if dist_sq > FURNACE_RADIUS * FURNACE_RADIUS {
+                    continue;
+                }
+                if let Some(block) = level.block(host, block_pos)
+                    && block.id(host) == "minecraft:furnace"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn plan_smelt(
+    recipe: &Recipe,
+    inventory: &[InventorySlot],
+    host: &dyn Host,
+    crafts: u32,
+) -> Option<Vec<Consume>> {
+    if recipe.ingredients.is_empty() {
+        return None;
+    }
+    let mut remaining: Vec<u32> = inventory.iter().map(|slot| slot.amount).collect();
+    let mut used: Vec<u32> = vec![0; inventory.len()];
+    for ingredient in &recipe.ingredients {
+        let mut need = crafts;
+        while need > 0 {
+            let (slot_index, slot) = inventory.iter().enumerate().find(|(i, slot)| {
+                remaining[*i] > 0 && ingredient.test(host, slot.resource.as_stack())
+            })?;
+            let take = need.min(remaining[slot_index]);
+            if take == 0 {
+                return None;
+            }
+            remaining[slot_index] -= take;
+            used[slot_index] += take;
+            need -= take;
+        }
+    }
+    let fuel_needed = smelt_fuel_needed(crafts);
+    let mut fuel_left = fuel_needed;
+    let mut fuel_keys = Vec::new();
+    for fuel_id in FUEL_ITEMS {
+        let Ok(id) = Identifier::parse(fuel_id) else {
+            continue;
+        };
+        if let Some(key) = host.item_key(&id) {
+            fuel_keys.push(key);
+        }
+    }
+    if fuel_keys.is_empty() {
+        return None;
+    }
+    while fuel_left > 0 {
+        let (slot_index, slot) = inventory.iter().enumerate().find(|(i, slot)| {
+            remaining[*i] > 0 && fuel_keys.contains(&slot.resource.item())
+        })?;
+        let take = fuel_left.min(remaining[slot_index]);
+        if take == 0 {
+            return None;
+        }
+        remaining[slot_index] -= take;
+        used[slot_index] += take;
+        fuel_left -= take;
+    }
+    Some(
+        inventory
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let amount = used[i];
+                (amount > 0).then(|| Consume {
+                    index: slot.index,
+                    resource: slot.resource.clone(),
+                    amount,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn handle_smelt_command(
+    host: &mut dyn ServerHost,
+    uuid: u128,
+    username: &str,
+    args: &str,
+) -> String {
+    const PREFIX: &str = "[smelt]";
+    if !is_agent_name(username) {
+        return format!("{PREFIX} only agent players (AgentNN) can smelt");
+    }
+    let mut parts = args.split_whitespace();
+    let Some(item_arg) = parts.next() else {
+        return format!("{PREFIX} usage: !smelt <item> [count]");
+    };
+    let count_arg = parts.next();
+    if parts.next().is_some() {
+        return format!("{PREFIX} usage: !smelt <item> [count]");
+    }
+    let crafts = match count_arg {
+        None => 1u32,
+        Some(text) => match text.parse::<u32>() {
+            Ok(0) | Err(_) => {
+                return format!("{PREFIX} count must be a number from 1 to {SMELT_MAX}");
+            }
+            Ok(value) if value > SMELT_MAX => {
+                return format!("{PREFIX} too many: at most {SMELT_MAX} items at once");
+            }
+            Ok(value) => value,
+        },
+    };
+    let lowered = item_arg.to_ascii_lowercase();
+    let item_id_text = if lowered.contains(':') {
+        lowered
+    } else {
+        format!("minecraft:{lowered}")
+    };
+    let Ok(item_id) = Identifier::parse(&item_id_text) else {
+        return format!("{PREFIX} unknown item: {item_arg}");
+    };
+    let display = display_item_id(&item_id);
+    let Some(player) = host.player(uuid) else {
+        return format!("{PREFIX} player not found");
+    };
+    let Some(level) = player.level(&*host) else {
+        return format!("{PREFIX} cannot find your level");
+    };
+    let Some(player_pos) = player.entity().position(&*host) else {
+        return format!("{PREFIX} cannot determine your position");
+    };
+    let has_furnace = {
+        let host_ref: &dyn Host = &*host;
+        furnace_near(host_ref, level, player_pos)
+    };
+    if !has_furnace {
+        return format!("{PREFIX} need a furnace within 4 blocks");
+    }
+    let Some(target_key) = host.item_key(&item_id) else {
+        return format!("{PREFIX} unknown item: {item_arg}");
+    };
+    let recipes = host.recipes_of_type("minecraft:smelting");
+    let Some(items) = player.entity().capability(host, &ENTITY_ITEMS, ()) else {
+        return format!("{PREFIX} cannot access your inventory");
+    };
+    let inventory_size = items.size(host).min(MAIN_INVENTORY_SLOTS);
+    let mut inventory = Vec::new();
+    for index in 0..inventory_size {
+        let Some(resource) = items.resource(host, index) else {
+            continue;
+        };
+        let amount = items.amount(host, index);
+        if amount > 0 {
+            inventory.push(InventorySlot {
+                index,
+                resource,
+                amount,
+            });
+        }
+    }
+    let Some((result_resource, result_count, consumes, fuel_used)) = (|| {
+        for recipe in recipes.iter() {
+            let Some(result) = recipe.results.iter().find(|stack| stack.item() == target_key)
+            else {
+                continue;
+            };
+            let host_ref: &dyn Host = &*host;
+            let plan = plan_smelt(recipe, &inventory, host_ref, crafts);
+            let Some(consumes) = plan else {
+                continue;
+            };
+            return Some((
+                ItemResource::of(result),
+                result.count(),
+                consumes,
+                smelt_fuel_needed(crafts),
+            ));
+        }
+        None
+    })() else {
+        let known_output = recipes
+            .iter()
+            .any(|recipe| recipe.results.iter().any(|stack| stack.item() == target_key));
+        if known_output {
+            return format!("{PREFIX} not enough ingredients or fuel for {display}");
+        }
+        return format!("{PREFIX} no smelting recipe for {display}");
+    };
+    let Some(total_output) = result_count.checked_mul(crafts) else {
+        return format!("{PREFIX} too many items in one smelt");
+    };
+    let outcome = host.transaction(|host, tx| -> Result<(), CraftFailure> {
+        for consume in &consumes {
+            let extracted = items.extract(host, tx, consume.index, &consume.resource, consume.amount);
+            if extracted != consume.amount {
+                return Err(CraftFailure::IngredientsChanged);
+            }
+        }
+        if items.insert_any(host, tx, &result_resource, total_output) != total_output {
+            return Err(CraftFailure::InventoryFull);
+        }
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => {
+            let item_text = item_id.to_string();
+            emit(
+                "smelt",
+                Some(username),
+                &[
+                    ("item", js(&item_text)),
+                    ("count", total_output.to_string()),
+                    ("crafts", crafts.to_string()),
+                    ("fuel", fuel_used.to_string()),
+                ],
+            );
+            if crafts == 1 {
+                format!("{PREFIX} smelted {total_output}x {display}")
+            } else {
+                format!("{PREFIX} smelted {total_output}x {display} ({crafts} crafts, {fuel_used} fuel)")
+            }
+        }
+        Err(CraftFailure::InventoryFull) => {
+            format!("{PREFIX} not enough inventory space; nothing smelted")
+        }
+        Err(CraftFailure::IngredientsChanged) => {
+            format!("{PREFIX} ingredients changed during smelting; nothing smelted")
+        }
+    }
+}
+
 fn handle_craft_command(
     host: &mut dyn ServerHost,
     uuid: u128,
@@ -921,6 +1180,9 @@ impl Hooks for AgentWarCore {
             event.replies.push(Text::literal(reply));
         } else if let Some(rest) = command_args(raw_text, "!take") {
             let reply = handle_storage_command(host, uuid, username, rest, false);
+            event.replies.push(Text::literal(reply));
+        } else if let Some(rest) = command_args(raw_text, "!smelt") {
+            let reply = handle_smelt_command(host, uuid, username, rest.trim());
             event.replies.push(Text::literal(reply));
         } else if let Some(rest) = command_args(raw_text, "!craft") {
             let reply = handle_craft_command(host, uuid, username, rest.trim());
@@ -1263,6 +1525,14 @@ mod tests {
         assert!(reply.contains("Agent14"));
         assert!(!reply.contains("Agent01"));
         assert!(handle_team_command("Agent07", "").contains("не входит"));
+    }
+
+    #[test]
+    fn smelt_fuel_needed_batches_eight_items_per_fuel() {
+        assert_eq!(smelt_fuel_needed(1), 1);
+        assert_eq!(smelt_fuel_needed(8), 1);
+        assert_eq!(smelt_fuel_needed(9), 2);
+        assert_eq!(smelt_fuel_needed(64), 8);
     }
 
     #[test]

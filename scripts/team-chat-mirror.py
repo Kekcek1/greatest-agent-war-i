@@ -22,6 +22,7 @@ from typing import Optional
 
 MAX_TEXT = 180
 DEFAULT_INTERVAL = 1.0
+DEFAULT_FLUSH_INTERVAL = 2.0
 
 
 def call_ctl(ctl: str, sock: str, argv: list[str], timeout: float = 4.0) -> Optional[dict]:
@@ -81,27 +82,53 @@ def new_tail(previous: list[str], current: list[str]) -> list[str]:
     return current[:len(current) - common]
 
 
-def send_to_owners(ctl: str, sock: str, owners: list[str], text: str) -> None:
+def send_to_owners(ctl: str, sock: str, owners: list[str], text: str,
+                   server_bin: Optional[str] = None, server_dir: Optional[str] = None) -> None:
     short = text if len(text) <= MAX_TEXT else text[: MAX_TEXT - 1] + "…"
     for owner in owners:
-        call_ctl(ctl, sock, ["chat", f"/msg {owner} {short}"], timeout=4.0)
+        if server_bin and server_dir:
+            subprocess.run([server_bin, "--dir", server_dir, "cmd", "msg", owner, short],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=4.0, check=False)
+        else:
+            call_ctl(ctl, sock, ["chat", f"/msg {owner} {short}"], timeout=4.0)
+
+
+def take_batch(pending: list[str]) -> str:
+    batch = ""
+    while pending:
+        piece = pending[0]
+        if len(batch) + len(piece) + 3 > MAX_TEXT:
+            if batch:
+                break
+            piece = piece[: MAX_TEXT - 1] + "…"
+        batch = piece if not batch else batch + " | " + piece
+        pending.pop(0)
+    return batch
 
 
 def run(ctl: str, sock: str, team: str, owners: list[str], interval: float,
-        once: bool = False) -> int:
+        once: bool = False, flush_interval: float = DEFAULT_FLUSH_INTERVAL,
+        server_bin: Optional[str] = None, server_dir: Optional[str] = None) -> int:
     previous: Optional[list[str]] = None
+    pending: list[str] = []
+    last_flush = 0.0
     while True:
         msg = call_ctl(ctl, sock, ["messages"], timeout=4.0)
         current = team_lines(msg, team)
         if previous is not None:
-            fresh = new_tail(previous, current)
-            for line in fresh:
+            pending.extend(new_tail(previous, current))
+        previous = current
+        now = time.monotonic()
+        if pending and (once or now - last_flush >= max(0.5, flush_interval)):
+            batch = take_batch(pending)
+            if batch:
                 try:
-                    send_to_owners(ctl, sock, owners, line)
-                    print(f"[mirror:{team}] {line}", flush=True)
+                    send_to_owners(ctl, sock, owners, batch, server_bin, server_dir)
+                    print(f"[mirror:{team}] {batch}", flush=True)
                 except Exception as exc:  # noqa: BLE001 - watcher stays alive
                     print(f"[mirror:{team}] send failed: {exc}", file=sys.stderr, flush=True)
-        previous = current
+            last_flush = time.monotonic()
         if once:
             return 0
         time.sleep(max(0.2, interval))
@@ -125,6 +152,11 @@ def main() -> int:
     parser.add_argument("--team", default=None, help="Ravens or Wolves")
     parser.add_argument("--owners", default="Hosaka,Pisya_KaKa")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
+    parser.add_argument("--flush-interval", type=float, default=DEFAULT_FLUSH_INTERVAL,
+                        help="send batched /msg at most once per this many seconds")
+    parser.add_argument("--server-bin", default=None,
+                        help="optional horizon-server binary; send via server console instead of agent chat")
+    parser.add_argument("--server-dir", default=None, help="server dir for --server-bin")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -135,7 +167,9 @@ def main() -> int:
     owners = [x.strip() for x in args.owners.split(",") if x.strip()]
     if not owners:
         parser.error("--owners is empty")
-    return run(args.ctl, args.socket, args.team, owners, args.interval, once=args.once)
+    return run(args.ctl, args.socket, args.team, owners, args.interval, once=args.once,
+               flush_interval=args.flush_interval, server_bin=args.server_bin,
+               server_dir=args.server_dir)
 
 
 if __name__ == "__main__":

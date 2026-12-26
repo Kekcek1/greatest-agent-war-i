@@ -529,7 +529,7 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
     turns = 0
     try:
         if args.agent_count > 1:
-            delay = order_index * 4.0
+            delay = order_index * 0.25
             if delay > 0:
                 stop.wait(delay)
         while not stop.is_set() and (args.turns <= 0 or turns < args.turns):
@@ -559,7 +559,7 @@ def worker(name: str, args, stop: threading.Event, secrets: list[str]) -> None:
             turns += 1
             if args.once or turns >= args.turns > 0:
                 break
-            stop.wait(args.interval + (int(name[-2:]) % 4) * 1.5)
+            stop.wait(args.interval + (order_index % 3) * 0.1)
     finally:
         log.close()
 
@@ -595,7 +595,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agents", default=DEFAULT_AGENTS,
                         help="список AgentNN через запятую; по умолчанию Agent01..Agent08")
     parser.add_argument("--turns", type=int, default=0, help="0 = бесконечно")
-    parser.add_argument("--interval", type=float, default=float(os.environ.get("AW_INTERVAL", "20")))
+    parser.add_argument("--interval", type=float, default=float(os.environ.get("AW_INTERVAL", "0.5")))
     parser.add_argument("--turn-timeout", type=int, default=int(os.environ.get("AW_TURN_TIMEOUT", "0")),
                         help="лимит одного хода в секундах; 0 (по умолчанию) = без таймаута")
     parser.add_argument("--session-reset-every", type=int, default=int(os.environ.get("AW_SESSION_RESET_EVERY", "0")))

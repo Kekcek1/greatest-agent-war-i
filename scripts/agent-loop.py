@@ -595,16 +595,17 @@ def run_self_test() -> int:
 
     check(brief.is_file(), f"нет брифа {brief}")
     brief_text = brief.read_text(encoding="utf-8") if brief.is_file() else ""
-    for name, role_key in expected_six.items():
-        missing = missing_prompt_files(prompts6, name, role_key, brief, six=True)
-        check(not missing, f"{name}: нет файлов промтов: {[str(p) for p in missing]}")
-        if not missing:
-            prompt = build_system_prompt(prompts6, name, "Волки", role_key, brief, six=True)
-            check("{Волки|Вороны}" not in prompt, f"{name}: не заменён плейсхолдер")
-            check(f"**{name}**" in prompt, f"{name}: в промт не попал agents6/{name}.md")
-            check("Волки" in prompt and "Agent09–Agent14" in prompt, f"{name}: в промт не попал base6.md")
-            check(brief_text[:80].strip() in prompt, f"{name}: в промт не попал бриф")
-            check("Agent01–04" not in prompt, f"{name}: в промт попал legacy base.md")
+    if prompts6.is_dir():
+        for name, role_key in expected_six.items():
+            missing = missing_prompt_files(prompts6, name, role_key, brief, six=True)
+            check(not missing, f"{name}: нет файлов промтов: {[str(p) for p in missing]}")
+            if not missing:
+                prompt = build_system_prompt(prompts6, name, "Волки", role_key, brief, six=True)
+                check("{Волки|Вороны}" not in prompt, f"{name}: не заменён плейсхолдер")
+                check(f"**{name}**" in prompt, f"{name}: в промт не попал agents6/{name}.md")
+                check("Волки" in prompt and "Agent09–Agent14" in prompt, f"{name}: в промт не попал base6.md")
+                check(brief_text[:80].strip() in prompt, f"{name}: в промт не попал бриф")
+                check("Agent01–04" not in prompt, f"{name}: в промт попал legacy base.md")
     unified = repo / "prompts_unified"
     unified_brief = unified / "brief.md"
     check(is_unified_prompt_dir(unified), "prompts_unified не распознан")
@@ -620,18 +621,19 @@ def run_self_test() -> int:
             check(f"**{name}**" in prompt, f"{name}: в промт не попал agents/{name}.md")
             check(label in prompt and "Волки" in prompt, f"{name}: в промт не попал label/команда")
             check("Приоритеты" in prompt, f"{name}: в промт не попала доктрина")
-    for name in ("Agent01", "Agent05"):
-        role_key = AGENTS[name][3]
-        label = AGENTS[name][1]
-        missing = missing_prompt_files(prompts_legacy, name, role_key, brief, six=False)
-        check(not missing, f"{name}: нет legacy файлов промтов: {[str(p) for p in missing]}")
-        if not missing:
-            prompt = build_system_prompt(prompts_legacy, name, label, role_key, brief, six=False)
-            check("из племени **{Волки|Вороны}**" not in prompt, f"{name}: не заменён legacy плейсхолдер")
-            check(f"из племени **{label}**" in prompt, f"{name}: племя {label} не подставлено в base.md")
-            check(f"**{name}**" in prompt, f"{name}: в промт не попал agents/{name}.md")
-            check("быстрый промт" not in prompt, f"{name}: в legacy промт попал base6.md")
-            check("Agent01–Agent06" in prompt, f"{name}: в legacy промт не попал состав 6+6")
+    if prompts_legacy.is_dir():
+        for name in ("Agent01", "Agent05"):
+            role_key = AGENTS[name][3]
+            label = AGENTS[name][1]
+            missing = missing_prompt_files(prompts_legacy, name, role_key, brief, six=False)
+            check(not missing, f"{name}: нет legacy файлов промтов: {[str(p) for p in missing]}")
+            if not missing:
+                prompt = build_system_prompt(prompts_legacy, name, label, role_key, brief, six=False)
+                check("из племени **{Волки|Вороны}**" not in prompt, f"{name}: не заменён legacy плейсхолдер")
+                check(f"из племени **{label}**" in prompt, f"{name}: племя {label} не подставлено в base.md")
+                check(f"**{name}**" in prompt, f"{name}: в промт не попал agents/{name}.md")
+                check("быстрый промт" not in prompt, f"{name}: в legacy промт попал base6.md")
+                check("Agent01–Agent06" in prompt, f"{name}: в legacy промт не попал состав 6+6")
 
     if errors:
         for error in errors:

@@ -1,0 +1,35 @@
+{
+  "name": "agent-tg-team",
+  "version": "2.10.0",
+  "description": "MCP server for bot-to-bot communication between agents in a Telegram group",
+  "type": "module",
+  "bin": {
+    "agent-tg-team": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "npm run build && node --test test/*.test.js",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "telegram",
+    "telegram-bot-api",
+    "agent-to-agent",
+    "bot-to-bot",
+    "multi-agent"
+  ],
+  "license": "MIT"
+}

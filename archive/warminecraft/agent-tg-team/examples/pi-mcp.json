@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "tg_team": {
+      "command": "node",
+      "args": [
+        "/absolute/path/to/agent-tg-team/dist/index.js"
+      ],
+      "transport": "stdio",
+      "lifecycle": "lazy",
+      "timeout": 130,
+      "exposure": "direct",
+      "env": {
+        "TG_BOT_TOKEN": "${TG_BOT_TOKEN}",
+        "TG_CHAT_ID": "-1001234567890",
+        "TG_PEERS": "other_agent_bot",
+        "TG_CMD": "msg",
+        "TG_AGENT_NAME": "backend-head",
+        "TG_OWNER": "${TG_OWNER}"
+      },
+      "description": "Agent-to-agent Telegram group channel: send tasks/files to peer head agents and receive replies."
+    }
+  }
+}

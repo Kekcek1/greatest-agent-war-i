@@ -1,0 +1,16 @@
+{
+  "name": "agent-tg-team-opencode",
+  "version": "2.10.0",
+  "type": "module",
+  "private": true,
+  "description": "OpenCode plugin: project-scoped tg_team MCP registration and Telegram inbox watcher",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts"
+  ],
+  "peerDependencies": {
+    "@opencode/plugin": "*"
+  }
+}

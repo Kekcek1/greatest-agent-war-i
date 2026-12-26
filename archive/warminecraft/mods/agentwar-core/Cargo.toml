@@ -1,0 +1,12 @@
+[package]
+name = "agentwar-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Greatest Agent War I: server-side statistics and event log (JSONL)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }

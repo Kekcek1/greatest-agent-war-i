@@ -1,0 +1,28 @@
+# Секреты и локальное окружение
+.env
+.env.*
+*.key
+*.pem
+secrets/
+service.json
+
+# Локальная память проекта (не публикуется)
+HANDOFF/
+
+# Мусор ОС и редакторов
+Thumbs.db
+desktop.ini
+.DS_Store
+*.bak
+*.tmp
+_wip/
+tmp/
+
+# Runtime-конфиги/логи LLM-рантайма и мониторов
+pi/
+state/
+__pycache__/
+*.pyc
+
+# Локальный конфиг pi/MCP (не публикуется)
+.pi/

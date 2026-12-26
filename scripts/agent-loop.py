@@ -453,7 +453,11 @@ def run_turn(name: str, cfg: dict, args, system_prompt: str, prompt: str, api_ke
         with ACTIVE_LOCK:
             ACTIVE[name] = (proc, cfg, log)
         try:
-            out, err = proc.communicate(timeout=args.turn_timeout)
+            turn_timeout = args.turn_timeout if args.turn_timeout and args.turn_timeout > 0 else None
+            if turn_timeout is None:
+                out, err = proc.communicate()
+            else:
+                out, err = proc.communicate(timeout=turn_timeout)
             out = redact((out or "").strip(), secrets)
             err = redact((err or "").strip(), secrets)
             log.write(f"[{time.strftime('%H:%M:%S')}] {name} rc={proc.returncode} {time.time()-started:.1f}s\n")
@@ -592,7 +596,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="список AgentNN через запятую; по умолчанию Agent01..Agent08")
     parser.add_argument("--turns", type=int, default=0, help="0 = бесконечно")
     parser.add_argument("--interval", type=float, default=float(os.environ.get("AW_INTERVAL", "20")))
-    parser.add_argument("--turn-timeout", type=int, default=int(os.environ.get("AW_TURN_TIMEOUT", "120")))
+    parser.add_argument("--turn-timeout", type=int, default=int(os.environ.get("AW_TURN_TIMEOUT", "0")),
+                        help="лимит одного хода в секундах; 0 (по умолчанию) = без таймаута")
     parser.add_argument("--session-reset-every", type=int, default=int(os.environ.get("AW_SESSION_RESET_EVERY", "0")))
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--brief", default=None)

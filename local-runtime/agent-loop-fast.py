@@ -871,7 +871,8 @@ class RpcSession:
     def run_turn(self, prompt: str, turn_timeout: float, round_limit: int) -> dict:
         """Отправить prompt и ждать agent_settled. После первого раунда с tool-call — abort."""
         started = time.monotonic()
-        deadline = started + turn_timeout
+        use_timeout = turn_timeout is not None and turn_timeout > 0
+        deadline = started + turn_timeout if use_timeout else None
         prompt_id = self._next_id("prompt")
         self.send({"id": prompt_id, "type": "prompt", "message": prompt})
         info: dict = {
@@ -887,10 +888,11 @@ class RpcSession:
         seen_assistant_first = False
         while True:
             now = time.monotonic()
-            if now >= deadline:
+            if deadline is not None and now >= deadline:
                 info["timed_out"] = True
                 break
-            ts, rec = self._recv(max(0.02, deadline - now))
+            wait = max(0.02, deadline - now) if deadline is not None else 0.5
+            ts, rec = self._recv(wait)
             if rec is None:
                 continue
             rtype = rec.get("type")
@@ -1278,7 +1280,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agents", default=os.environ.get("AGENT_LIST") or DEFAULT_AGENTS)
     parser.add_argument("--turns", type=int, default=0, help="0 = бесконечно")
     parser.add_argument("--interval", type=float, default=float(os.environ.get("AW_INTERVAL", "0.5")))
-    parser.add_argument("--turn-timeout", type=float, default=float(os.environ.get("AW_TURN_TIMEOUT", "110")))
+    parser.add_argument("--turn-timeout", type=float, default=float(os.environ.get("AW_TURN_TIMEOUT", "0")),
+                        help="лимит одного хода в секундах; 0 (по умолчанию) = без таймаута")
     parser.add_argument("--startup-timeout", type=float, default=float(os.environ.get("AW_STARTUP_TIMEOUT", "25")))
     parser.add_argument("--start-stagger", type=float, default=float(os.environ.get("AW_START_STAGGER", "0.4")))
     parser.add_argument("--session-reset-every", type=int,

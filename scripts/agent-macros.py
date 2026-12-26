@@ -548,6 +548,37 @@ def _now_remaining(deadline: float) -> float:
     return deadline - time.monotonic()
 
 
+def _door_interact_arguments(downstream: Downstream, arguments: dict, timeout: float) -> dict:
+    """Если interact нацелен на верхнюю половину двери — переводит на нижнюю (headless door fix)."""
+    if not isinstance(arguments, dict):
+        return arguments
+    coords = [arguments.get(k) for k in ("x", "y", "z")]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in coords):
+        return arguments
+    x, y, z = (int(v) for v in coords)
+    try:
+        probe = downstream.call_tool("block", {"x": x, "y": y, "z": z},
+                                     timeout=max(0.5, min(2.5, timeout)))
+    except Exception:
+        return arguments
+    if not probe.ok or not isinstance(probe.data, dict):
+        return arguments
+    block = probe.data.get("block") or probe.data.get("id") or ""
+    if not isinstance(block, str) or not block.strip().lower().endswith("_door"):
+        return arguments
+    props = probe.data.get("properties") or probe.data.get("state") or {}
+    half = ""
+    if isinstance(props, dict):
+        half = str(props.get("half") or "")
+    elif isinstance(props, str):
+        half = props
+    if "half=upper" in half or half == "upper":
+        adjusted = dict(arguments)
+        adjusted["y"] = y - 1
+        return adjusted
+    return arguments
+
+
 def _pos3(value: Any) -> Optional[tuple[int, int, int]]:
     if isinstance(value, (list, tuple)) and len(value) == 3:
         if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
@@ -1394,7 +1425,15 @@ def run_proxy(downstream: Downstream, allow_macros: bool, call_timeout: float,
                             result = _modern_frame(result, params, server_info)
                             _emit({"jsonrpc": "2.0", "id": mid, "result": result})
                             continue
-                        reply = downstream.forward_tool_call(msg, name, call_timeout)
+                        send_msg = msg
+                        if name == "interact":
+                            adjusted = _door_interact_arguments(downstream, arguments, call_timeout)
+                            if adjusted is not arguments:
+                                send_msg = dict(msg)
+                                send_params = dict(params)
+                                send_params["arguments"] = adjusted
+                                send_msg["params"] = send_params
+                        reply = downstream.forward_tool_call(send_msg, name, call_timeout)
                         failed_targets.after(name, arguments, reply)
                         _emit(reply)
                     else:
@@ -1627,6 +1666,16 @@ def handle_call(name, args):
     if name == "messages":
         lines = [e["text"] for e in reversed(events)] or ["<Agent02> hi"]
         return text_result({"chat": lines[:int(args.get("n", 20))], "order": "newest first"})
+    if name == "block":
+        half = os.environ.get("FAKE_DOOR_HALF", "")
+        if half:
+            return text_result({"pos": [args.get("x"), args.get("y"), args.get("z")],
+                                "block": "minecraft:oak_door", "properties": {"half": half}})
+        return text_result({"pos": [args.get("x"), args.get("y"), args.get("z")],
+                            "block": "minecraft:stone", "properties": {}})
+    if name == "interact":
+        return text_result({"ok": True, "pos": [args.get("x"), args.get("y"), args.get("z")],
+                            "changed": False})
     return text_result({"error": "forbidden tool executed: " + name}, True)
 
 for line in sys.stdin:
@@ -1800,6 +1849,30 @@ class AgentMacrosTests(unittest.TestCase):
         self.assertEqual(blocked["error"], "repeated_failed_target")
         gate.after("goto", args, {"result": {"isError": False, "content": []}})
         self.assertIsNone(gate.before("goto", args))
+
+    def test_interact_redirects_upper_door_to_lower_half(self) -> None:
+        client = self._client(allow_macros=True, env={"FAKE_DOOR_HALF": "upper"})
+        client.initialize()
+        reply = client.call_tool("interact", {"x": 5, "y": 64, "z": 2})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        entries = self._trace_entries()
+        blocks = [e for e in entries if e["tool"] == "block"]
+        interacts = [e for e in entries if e["tool"] == "interact"]
+        self.assertEqual(len(blocks), 1)
+        self.assertGreaterEqual(len(interacts), 1)
+        self.assertEqual(interacts[-1]["args"]["y"], 63)
+        self.assertEqual(client.close(), 0)
+
+        client = self._client(allow_macros=True, env={"FAKE_DOOR_HALF": "lower"})
+        client.initialize()
+        reply = client.call_tool("interact", {"x": 5, "y": 63, "z": 2})
+        summary, is_error = _tool_summary(reply)
+        self.assertFalse(is_error, summary)
+        entries = self._trace_entries()
+        interacts = [e for e in entries if e["tool"] == "interact"]
+        self.assertEqual(interacts[-1]["args"]["y"], 63)
+        self.assertEqual(client.close(), 0)
 
     def test_allowlist_matches_agent_loop(self) -> None:
         loop_path = Path(__file__).resolve().parent / "agent-loop.py"
